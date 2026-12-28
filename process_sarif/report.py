@@ -43,18 +43,18 @@ def load_archive_dir(root: pathlib.Path) -> dict:
             continue
         try:
             sarif = SarifFile.from_path(str(sarif_path), verbose=False)
-        except (KeyError, IndexError, TypeError, ValueError):
+        except Exception:  # the parser has no defined error set for malformed input
             sarif = None
         if sarif is None or sarif.tool is None:
             unparsed.append(str(sarif_path.relative_to(root)))
             continue
-        tool = sarif.tool.name
+        tool = str(sarif.tool.name)
         tools.add(tool)
         counts = entry.setdefault(tool, {'results': 0, 'levels': Counter(), 'rules': Counter()})
         for result in sarif.results:
             counts['results'] += 1
-            counts['levels'][str(result.level)] += 1
-            counts['rules'][result.ruleId or result.message] += 1
+            counts['levels'][str(result.level) if result.level else 'unknown'] += 1
+            counts['rules'][str(result.ruleId or result.message)] += 1
     for entry in packages.values():
         for counts in entry.values():
             counts['levels'] = dict(counts['levels'])
@@ -146,7 +146,7 @@ Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 </table>
 <h2>By package</h2>
 <p>Result count per tool, with the change since the previous archive in brackets.
-"not run" means the tool produced no SARIF for that package.</p>
+"not run" means no parseable SARIF from that tool; see the list below.</p>
 <table>
 <tr><th>Package</th>{header}</tr>
 {''.join(rows)}
@@ -174,9 +174,9 @@ def main(argv=None):
         with open(args.previous) as f:
             add_deltas(report, json.load(f))
     os.makedirs(args.output, exist_ok=True)
-    with open(os.path.join(args.output, 'report.json'), 'w') as f:
+    with open(os.path.join(args.output, 'report.json'), 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=2, sort_keys=True)
-    with open(os.path.join(args.output, 'index.html'), 'w') as f:
+    with open(os.path.join(args.output, 'index.html'), 'w', encoding='utf-8') as f:
         f.write(render_html(report))
 
 

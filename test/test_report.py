@@ -12,10 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
 import json
 import tarfile
 
 from process_sarif import report
+import pytest
 
 
 def sarif(tool, rule_ids):
@@ -96,6 +98,10 @@ def test_deltas_compare_with_previous_report(tmp_path):
     assert result['previous_timestamp'] == '20261226T000000Z'
     assert result['packages']['rcl']['Cobra']['delta'] == -3
 
+    fresh = report.load_archive_dir(root)
+    report.add_deltas(fresh, {'packages': {'rcl': {}}})
+    assert 'delta' not in fresh['packages']['rcl']['Cobra']
+
 
 def test_html_marks_tools_that_did_not_run_and_escapes_names(tmp_path):
     root = make_archive_dir(tmp_path, {
@@ -132,3 +138,56 @@ def test_records_sarif_with_an_unresolvable_artifact_index(tmp_path):
     result = report.load_archive_dir(root)
 
     assert result['unparsed_sarif'] == ['build/rcl/test_results/rcl/cobra.sarif']
+
+
+def _broken(edit):
+    data = json.loads(sarif('Cobra', ['R0']))
+    edit(data['runs'][0])
+    return json.dumps(data)
+
+
+@pytest.mark.parametrize('text', [
+    _broken(lambda run: run['results'][0].update(locations=[])),
+    _broken(lambda run: run['results'][0].update(level=5)),
+    '[' * 100000 + ']' * 100000,
+], ids=['no-locations', 'non-string-level', 'deep-nesting'])
+def test_records_sarif_the_parser_rejects(tmp_path, text):
+    root = make_archive_dir(tmp_path, {('rcl', 'cobra.sarif'): text})
+
+    result = report.load_archive_dir(root)
+
+    assert result['unparsed_sarif'] == ['build/rcl/test_results/rcl/cobra.sarif']
+
+
+def test_non_string_names_do_not_break_the_report(tmp_path):
+    data = json.loads(sarif('Cobra', ['R0']))
+    data['runs'][0]['tool']['driver']['name'] = 7
+    data['runs'][0]['results'][0]['ruleId'] = ['R0']
+    root = make_archive_dir(tmp_path, {('rcl', 'cobra.sarif'): json.dumps(data)})
+
+    result = report.load_archive_dir(root)
+    page = report.render_html(result)
+
+    assert result['packages']['rcl']['7']['rules'] == {"['R0']": 1}
+    assert '<th>7</th>' in page
+
+
+def test_skips_empty_sarif(tmp_path):
+    root = make_archive_dir(tmp_path, {('rcl', 'cobra.sarif'): ''})
+
+    result = report.load_archive_dir(root)
+
+    assert result['packages'] == {'rcl': {}}
+    assert result['unparsed_sarif'] == []
+
+
+def test_refuses_archive_members_outside_the_extraction_dir(tmp_path):
+    archive = tmp_path / 'evil.tar.bz2'
+    with tarfile.open(archive, 'w:bz2') as tar:
+        member = tarfile.TarInfo('../evil')
+        member.size = 4
+        tar.addfile(member, io.BytesIO(b'evil'))
+
+    with pytest.raises(tarfile.FilterError):
+        report.load_archive(str(archive))
+    assert not (tmp_path / 'evil').exists()
