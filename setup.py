@@ -20,6 +20,7 @@ setup(
             'duplicates = process_sarif.duplicates:main',
             'make_build_archive = process_sarif.build_results_archive:main',
             'replace_misra = process_sarif.replace_misra:main',
+            'report = process_sarif.report:main',
             'sarif_load_test = process_sarif.sarif_load_test:main',
             'visualize = process_sarif.visualize:main',
         ],
