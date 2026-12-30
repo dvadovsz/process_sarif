@@ -405,9 +405,6 @@ toggles.forEach(b => b.addEventListener('click',
   () => setOpen(b, b.getAttribute('aria-expanded') !== 'true')));
 document.getElementById('expand-all').onclick = () => toggles.forEach(b => setOpen(b, true));
 document.getElementById('collapse-all').onclick = () => toggles.forEach(b => setOpen(b, false));
-const linked = location.hash && document.querySelector(
-  'button.toggle[aria-controls="' + CSS.escape(location.hash.slice(1)) + '"]');
-if (linked) {{ setOpen(linked, true); linked.scrollIntoView(); }}
 </script>
 <noscript><style>tr.detail {{ display: table-row; }} #expand-all, #collapse-all {{
   display: none; }}</style></noscript>
