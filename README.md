@@ -14,6 +14,14 @@ All of the following tools are run with `ros2 run process_sarif <tool_name>` aft
     - This tool finds SARIF Results across tools that 1) share the same Artifact and 2) share the same Region, and 3) match the same ruleId. It will help us identify if two tools report the same Result, or if two different rules across tools actually refer to the same kind of violation.
 - visualize
     - This tool generates visualizations. Currently, it creates a `spaceros_ws/level_count.png` histogram that displays how many Results are present at each warning level (Error, Warning, Unknown).
+- report
+    - This tool summarizes a build results archive from `make_build_archive`, as a `.tar.bz2` or an extracted directory. Run it as `ros2 run process_sarif report <archive> -o <output dir>`. It writes `index.html`, `report.json` with the counts and an overall red, amber, or green status, and `packages/<package>.json` with every result. It reads the raw SARIF under `build/` in the archive. Options:
+        - `--previous <report.json>` compares with an earlier report. A tool that stopped producing SARIF for a package turns the status red.
+        - `--known-issues <file.toml>` lists `[[finding]]` entries that already have an issue and `[[gap]]` entries for known limits of the analysis.
+        - `--rule-docs <file.toml>` lists `[[rule]]` entries that say what each rule means.
+        - `--config <file.toml>` sets the title, the workspace path, the fallback issue tracker, the tool order, and the rules that report analyzer setup errors.
+        - `--report-url`, `--known-issues-url`, and `--rerun-url` add links to the page.
+    - It refuses an archive with links or devices, more than 20,000 members, or more than 256 MiB unpacked. A SARIF file it cannot read is listed on the page and turns the status red. It needs Python 3.11 or newer.
 
 ## 2. Files
 These are files that aren't run directly, but can be imported by your own scripts to use SARIF processing tools present in this package.
@@ -38,5 +46,5 @@ These tools are available to install from the [Snap Store](https://snapcraft.io/
 ### Install: 
 `snap install process-sarif`
 ### Usage
-Navigate to a directory containing the SARIF file(s) you wish to analyze. Run any of the available commands (sarif-load-test, conformance, duplicates, visualize), as `process-sarif.<app_name>` (ie: process-sarif.sarif-load-test)
+Navigate to a directory containing the SARIF file(s) you wish to analyze. Run any of the available commands (sarif-load-test, conformance, duplicates, visualize), as `process-sarif.<app_name>` (ie: process-sarif.sarif-load-test). The snap does not include `report`.
 

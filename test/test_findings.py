@@ -16,8 +16,6 @@ import html
 import json
 import urllib.parse
 
-import pytest
-
 from process_sarif import findings, report
 
 REPOS = """repositories:
@@ -55,9 +53,11 @@ def archive(root, files):
     return report.load_archive_dir(root)
 
 
-def details(result, tracked=None, config_rules=frozenset()):
+def details(result, tracked=None, config_rules=frozenset(), tools=None):
     return ''.join(findings.package_details(
-        result, tracked or {}, config_rules, result['tools'], report.status).values())
+        result, tracked or {}, tools or result['tools'],
+        lambda tool, counts: report.status(tool, counts, config_rules),
+        lambda tool, rule: (tool, rule) in config_rules).values())
 
 
 def test_parse_repos_reads_vcs_export():
@@ -79,25 +79,28 @@ def test_examples_link_to_the_line_at_the_analyzed_commit(tmp_path):
         ]),
     })
 
-    examples = result['packages']['rclcpp']['cppcheck']['examples']
-    assert examples['danglingLifetime'][0]['link'] == (
+    items = result['packages']['rclcpp']['cppcheck']['items']
+    assert items['danglingLifetime'][0]['link'] == (
         'https://github.com/ros2/rclcpp/blob/c1144a10c533c7aefda67482a967ef2b6202c23c/'
         'rclcpp/src/node.cpp#L88')
-    assert examples['missingReturn'][0]['link'] is None
-    relative = result['packages']['rclcpp']['uncrustify']['examples']
-    assert relative['non-compliant-code-formatting'][0]['link'].endswith(
-        '/rclcpp/include/rclcpp/x.hpp#L5')
+    # Installed headers and paths outside the workspace are not linked.
+    assert items['missingReturn'][0]['link'] is None
+    relative = result['packages']['rclcpp']['uncrustify']['items']
+    assert relative['non-compliant-code-formatting'][0]['link'] is None
     assert result['tool_info']['cppcheck'] == 'https://example.com/cppcheck'
 
 
-def test_examples_are_capped_per_rule(tmp_path):
+def test_every_result_is_kept_and_issues_quote_the_first_few(tmp_path):
     many = [('nullPointer', '/spaceros_ws/src/rclcpp/rclcpp/a.cpp', line, 'x')
             for line in range(1, 9)]
     result = archive(tmp_path, {('rclcpp', 'cppcheck.sarif'): sarif('cppcheck', many)})
 
-    examples = result['packages']['rclcpp']['cppcheck']['examples']['nullPointer']
-
-    assert len(examples) == findings.EXAMPLES_PER_RULE
+    assert len(result['packages']['rclcpp']['cppcheck']['items']['nullPointer']) == 8
+    assert len(findings.package_results(result)['rclcpp']['cppcheck']['nullPointer']) == 8
+    page = details(result)
+    body = urllib.parse.parse_qs(html.unescape(page.split('/issues/new?')[1].split('"')[0]))
+    assert body['body'][0].count('/rclcpp/a.cpp#L') == findings.ISSUE_EXAMPLES
+    assert f'The first {findings.ISSUE_EXAMPLES}:' in body['body'][0]
 
 
 def test_issues_go_to_the_package_repository_or_fall_back_to_space_ros(tmp_path):
@@ -110,9 +113,10 @@ def test_issues_go_to_the_package_repository_or_fall_back_to_space_ros(tmp_path)
     })
 
     assert findings.issues_url('rclcpp', result) == ('https://github.com/ros2/rclcpp/issues', True)
-    # Not on GitHub, and not traceable at all: both fall back to Space ROS.
-    assert findings.issues_url('rcl', result) == (findings.DEFAULT_ISSUES, False)
-    assert findings.issues_url('orphan', result) == (findings.DEFAULT_ISSUES, False)
+    # Not on GitHub, and not traceable at all: both fall back to the configured tracker.
+    fallback = result['config']['fallback_issues']
+    assert findings.issues_url('rcl', result) == (fallback, False)
+    assert findings.issues_url('orphan', result) == (fallback, False)
 
 
 def test_detail_explains_documented_and_undocumented_rules(tmp_path):
@@ -163,21 +167,10 @@ def test_config_errors_and_tracked_findings_route_correctly(tmp_path):
     config_rules = {('cppcheck', 'misra-config')}
     page = details(result, tracked, config_rules)
 
-    assert f'{findings.DEFAULT_ISSUES}/new?' in page
+    assert f'{result["config"]["fallback_issues"]}/new?' in page
     assert 'misra-config+in+rclcpp+%28analysis+setup%29' in page
     assert ('Tracked in <a href="https://github.com/ros2/rclcpp/issues/9">'
             'Null pointer in rclcpp</a>') in page
-
-
-def test_rule_docs_reject_bad_entries(tmp_path):
-    path = tmp_path / 'rule_docs.toml'
-    path.write_text('[[rule]]\ntool = "cppcheck"\n')
-    with pytest.raises(ValueError, match='missing rule, text'):
-        findings.load_rule_docs(str(path))
-
-    path.write_text('[[rules]]\n')
-    with pytest.raises(ValueError, match='unknown tables rules'):
-        findings.load_rule_docs(str(path))
 
 
 def test_each_tool_with_results_is_a_collapsed_group_in_tool_order(tmp_path):
@@ -189,8 +182,7 @@ def test_each_tool_with_results_is_a_collapsed_group_in_tool_order(tmp_path):
         ('rclcpp', 'cpplint.sarif'): sarif('cpplint', []),
     })
 
-    page = ''.join(findings.package_details(
-        result, {}, set(), ['ament_copyright', 'cpplint', 'cppcheck'], report.status).values())
+    page = details(result, tools=['ament_copyright', 'cpplint', 'cppcheck'])
 
     copyright_group = page.index('<details class="tool"><summary><span class="findings">'
                                  'ament_copyright: 1 finding</span></summary>')

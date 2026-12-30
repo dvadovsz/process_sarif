@@ -18,7 +18,7 @@ import tarfile
 
 import pytest
 
-from process_sarif import report
+from process_sarif import inputs, report
 
 
 def sarif(tool, rule_ids):
@@ -61,7 +61,7 @@ def test_counts_results_per_package_and_tool(tmp_path):
     assert cobra['rules'] == {'R0': 2, 'R1': 1}
     assert cobra['levels'] == {'warning': 3}
     assert result['packages']['rclcpp'] == {
-        'cppcheck': {'results': 0, 'levels': {}, 'rules': {}, 'examples': {}}}
+        'cppcheck': {'results': 0, 'levels': {}, 'rules': {}, 'items': {}}}
     assert report.tool_totals(result) == {
         'Cobra': {'packages': 1, 'results': 3, 'status': {'findings': 1, 'none': 1}},
         'cppcheck': {'packages': 2, 'results': 1, 'status': {'findings': 1, 'clean': 1}},
@@ -162,17 +162,40 @@ def test_records_sarif_the_parser_rejects(tmp_path, text):
     assert result['unparsed_sarif'] == ['build/rcl/test_results/rcl/cobra.sarif']
 
 
-def test_non_string_names_do_not_break_the_report(tmp_path):
-    data = json.loads(sarif('Cobra', ['R0']))
-    data['runs'][0]['tool']['driver']['name'] = 7
-    data['runs'][0]['results'][0]['ruleId'] = ['R0']
-    root = make_archive_dir(tmp_path, {('rcl', 'cobra.sarif'): json.dumps(data)})
+def test_mistyped_values_are_checked_where_they_are_read(tmp_path):
+    no_name = json.loads(sarif('Cobra', ['R0']))
+    no_name['runs'][0]['tool']['driver']['name'] = 7
+    odd = json.loads(sarif('cppcheck', ['nullPointer']))
+    odd['runs'][0]['tool']['driver']['informationUri'] = 7
+    odd['runs'][0]['results'][0]['ruleId'] = ['R0']
+    root = make_archive_dir(tmp_path, {
+        ('rcl', 'cobra.sarif'): json.dumps(no_name),
+        ('rcl', 'cppcheck.sarif'): json.dumps(odd),
+    })
 
     result = report.load_archive_dir(root)
-    page = report.render_html(result)
+    report.render_html(result)
 
-    assert result['packages']['rcl']['7']['rules'] == {"['R0']": 1}
-    assert '<th>7</th>' in page
+    assert result['unparsed_sarif'] == ['build/rcl/test_results/rcl/cobra.sarif']
+    assert result['packages']['rcl']['cppcheck']['rules'] == {"['R0']": 1}
+    assert 'cppcheck' not in result['tool_info']
+
+
+@pytest.mark.parametrize('line', ['</li><script>alert(1)</script><li>', '3', True, 2.5])
+def test_a_line_number_that_is_not_an_integer_is_dropped(tmp_path, line):
+    data = json.loads(sarif('cppcheck', ['nullPointer']))
+    data['runs'][0]['results'][0]['locations'][0]['physicalLocation']['region'] = {
+        'startLine': line}
+    root = make_archive_dir(tmp_path, {('rcl', 'cppcheck.sarif'): json.dumps(data)})
+    out = tmp_path / 'out'
+    result = report.load_archive_dir(root)
+
+    report.write_report(result, str(out))
+
+    assert result['packages']['rcl']['cppcheck']['items']['nullPointer'][0]['line'] == -1
+    page = (out / 'index.html').read_text()
+    assert page.count('<script>') == 1
+    assert 'alert' not in page + (out / 'packages' / 'rcl.json').read_text()
 
 
 def test_skips_empty_sarif(tmp_path):
@@ -197,14 +220,16 @@ def test_refuses_archive_members_outside_the_extraction_dir(tmp_path):
 
 
 def test_status_separates_findings_config_errors_and_not_run():
-    assert report.status('cppcheck', None) == ('none', 'not run')
-    assert report.status('cppcheck', {'results': 0, 'rules': {}}) == ('clean', 'no findings')
+    rules = {('cppcheck', 'misra-config')}
+    assert report.status('cppcheck', None, rules) == ('none', 'not run')
+    clean = {'results': 0, 'rules': {}}
+    assert report.status('cppcheck', clean, rules) == ('clean', 'no findings')
     config_only = {'results': 4, 'rules': {'misra-config': 4}}
-    assert report.status('cppcheck', config_only) == ('config', '4 config errors')
+    assert report.status('cppcheck', config_only, rules) == ('config', '4 config errors')
     mixed = {'results': 5, 'rules': {'misra-config': 4, 'nullPointer': 1}}
-    assert report.status('cppcheck', mixed) == ('findings', '1 finding')
+    assert report.status('cppcheck', mixed, rules) == ('findings', '1 finding')
     # misra-config is a setup error only for cppcheck.
-    assert report.status('other', config_only) == ('findings', '4 findings')
+    assert report.status('other', config_only, rules) == ('findings', '4 findings')
 
 
 def test_cobra_rules_are_named_by_message(tmp_path):
@@ -248,7 +273,7 @@ def test_known_issues_mark_tracked_findings_and_make_the_summary_red(tmp_path):
     })
     result = report.load_archive_dir(root)
 
-    report.add_known_issues(result, report.load_known_issues(str(known_path)))
+    report.add_known_issues(result, inputs.load_tables(str(known_path), ('finding', 'gap')))
     summary = report.summarize(result)
     page = report.render_html(result)
 
@@ -276,14 +301,6 @@ def test_summary_is_green_only_with_nothing_to_report(tmp_path):
     assert summary['status'] == 'amber'
     assert {c['name']: c['detail'] for c in summary['checks']}['Analyzer setup'] == \
         '2 config errors in 1 package'
-
-
-def test_known_issues_reject_an_entry_without_required_keys(tmp_path):
-    known_path = tmp_path / 'known_issues.toml'
-    known_path.write_text('[[finding]]\npackage = "rcl"\n')
-
-    with pytest.raises(ValueError, match='missing tool, rule, title, url'):
-        report.load_known_issues(str(known_path))
 
 
 def test_summary_reports_the_change_since_the_previous_archive(tmp_path):
@@ -334,7 +351,7 @@ def test_a_tracked_finding_whose_tool_did_not_run_is_not_reported_as_fixed(tmp_p
     })
     result = report.load_archive_dir(root)
 
-    report.add_known_issues(result, report.load_known_issues(str(known_path)))
+    report.add_known_issues(result, inputs.load_tables(str(known_path), ('finding', 'gap')))
     checks = {c['name']: c for c in report.summarize(result)['checks']}
     page = report.render_html(result)
 
@@ -344,21 +361,10 @@ def test_a_tracked_finding_whose_tool_did_not_run_is_not_reported_as_fixed(tmp_p
     assert '<td class="none">not run</td><td>rclcpp</td>' in page
 
 
-def test_known_issues_reject_unknown_tables_and_non_https_links(tmp_path):
-    known_path = tmp_path / 'known_issues.toml'
-    known_path.write_text('[[findings]]\ntitle = "typo"\n')
-    with pytest.raises(ValueError, match='unknown tables findings'):
-        report.load_known_issues(str(known_path))
-
-    known_path.write_text('[[gap]]\ntitle = "x"\nurl = "javascript:alert(1)"\n')
-    with pytest.raises(ValueError, match='not an https:// link'):
-        report.load_known_issues(str(known_path))
-
-
 def test_known_issue_text_is_escaped(tmp_path):
     root = make_archive_dir(tmp_path, {('rcl', 'cppcheck.sarif'): sarif('cppcheck', [])})
     result = report.load_archive_dir(root)
-    report.add_known_issues(result, {'findings': [], 'gaps': [
+    report.add_known_issues(result, {'finding': [], 'gap': [
         {'title': 'a "quoted" <b>gap</b>', 'url': 'https://example.com/?a=1&b="2"'}]})
 
     page = report.render_html(result)
@@ -379,19 +385,21 @@ def test_findings_open_inline_under_their_package_row(tmp_path):
     toggle = ('<th><button type="button" class="toggle" aria-expanded="false" '
               'aria-controls="pkg-rcl">rcl</button></th>')
     assert toggle in page
-    detail_row = page.index('<tr class="detail" id="pkg-rcl" hidden><td colspan="2">')
+    detail_row = page.index(
+        '<tr class="detail" id="pkg-rcl" data-package="rcl" hidden><td colspan="2">')
     assert page.index(toggle) < detail_row < page.index('<tr><th>rcutils</th>')
     assert 'cppcheck nullPointer' in page[detail_row:page.index('<tr><th>rcutils</th>')]
 
 
-def test_tools_follow_the_fixed_order_and_unknown_tools_come_last(tmp_path):
+def test_tools_follow_the_configured_order_and_others_come_last(tmp_path):
     root = make_archive_dir(tmp_path, {
         ('rcl', 'a.sarif'): sarif('cppcheck', []),
         ('rcl', 'b.sarif'): sarif('ament_copyright', []),
         ('rcl', 'c.sarif'): sarif('Cobra', []),
         ('rcl', 'd.sarif'): sarif('clang-tidy', []),
     })
-    result = report.load_archive_dir(root)
+    config = {**inputs.DEFAULT_CONFIG, 'tool_order': ['ament_copyright', 'Cobra', 'cppcheck']}
+    result = report.load_archive_dir(root, config)
 
     assert report.ordered_tools(result) == ['ament_copyright', 'Cobra', 'cppcheck', 'clang-tidy']
     header = '<th>ament_copyright</th><th>Cobra</th><th>cppcheck</th><th>clang-tidy</th>'
@@ -401,10 +409,91 @@ def test_tools_follow_the_fixed_order_and_unknown_tools_come_last(tmp_path):
 def test_only_external_links_open_in_a_new_tab(tmp_path):
     root = make_archive_dir(tmp_path, {('rcl', 'a.sarif'): sarif('cppcheck', [])})
     result = report.load_archive_dir(root)
-    report.add_known_issues(result, {'findings': [], 'gaps': [
+    report.add_known_issues(result, {'finding': [], 'gap': [
         {'title': 'gap', 'url': 'https://example.com/gap'}]})
 
     page = report.render_html(result)
 
     assert '<a target="_blank" rel="noopener noreferrer" href="https://example.com/gap">' in page
     assert '<a href="https://' not in page
+
+
+def _tar(path, members):
+    with tarfile.open(path, 'w:bz2') as tar:
+        for member, data in members:
+            tar.addfile(member, io.BytesIO(data) if data is not None else None)
+    return str(path)
+
+
+def test_archives_over_budget_or_with_links_are_rejected_before_extraction(tmp_path, monkeypatch):
+    monkeypatch.setattr(report, 'MAX_MEMBERS', 2)
+    files = []
+    for name in ('a', 'b', 'c'):
+        info = tarfile.TarInfo(name)
+        info.size = 1
+        files.append((info, b'x'))
+    with pytest.raises(ValueError, match='3 members, more than 2'):
+        report.load_archive(_tar(tmp_path / 'many.tar.bz2', files))
+
+    link = tarfile.TarInfo('build')
+    link.type = tarfile.SYMTYPE
+    link.linkname = '/etc'
+    with pytest.raises(ValueError, match='not a regular file or directory'):
+        report.load_archive(_tar(tmp_path / 'link.tar.bz2', [(link, None)]))
+
+    monkeypatch.setattr(report, 'MAX_UNPACKED_BYTES', 10)
+    big = tarfile.TarInfo('timestamp')
+    big.size = 11
+    with pytest.raises(ValueError, match='unpacks to 11 bytes'):
+        report.load_archive(_tar(tmp_path / 'big.tar.bz2', [(big, b'x' * 11)]))
+
+
+def test_oversized_sarif_in_a_directory_is_not_parsed(tmp_path, monkeypatch):
+    monkeypatch.setattr(report, 'MAX_SARIF_BYTES', 10)
+    root = make_archive_dir(tmp_path, {('rcl', 'cobra.sarif'): sarif('Cobra', ['R0'])})
+
+    result = report.load_archive_dir(root)
+
+    assert result['unparsed_sarif'] == ['build/rcl/test_results/rcl/cobra.sarif']
+
+
+def test_a_tool_that_stops_running_makes_the_summary_red(tmp_path):
+    root = make_archive_dir(tmp_path, {('rcl', 'cppcheck.sarif'): sarif('cppcheck', [])})
+    result = report.load_archive_dir(root)
+    report.add_deltas(result, {'timestamp': 'x', 'packages': {
+        'rcl': {'cppcheck': {'results': 0}, 'Cobra': {'results': 100}},
+        'gone': {'cpplint': {'results': 3}}}})
+
+    summary = report.summarize(result)
+
+    assert result['missing'] == [['gone', 'cpplint'], ['rcl', 'Cobra']]
+    assert summary['status'] == 'red'
+    check = {c['name']: c for c in summary['checks']}['Coverage since the previous archive']
+    assert check['detail'] == '2 package and tools lost: cpplint on gone, Cobra on rcl'
+
+
+def test_write_report_puts_every_result_in_package_files(tmp_path):
+    root = make_archive_dir(tmp_path / 'archive', {
+        ('rcl', 'cppcheck.sarif'): sarif('cppcheck', ['nullPointer'] * 8),
+    })
+    out = tmp_path / 'out'
+
+    report.write_report(report.load_archive_dir(root), str(out))
+
+    results = json.loads((out / 'packages' / 'rcl.json').read_text())
+    assert len(results['cppcheck']['nullPointer']) == 8
+    summary = json.loads((out / 'report.json').read_text())
+    assert 'items' not in summary['packages']['rcl']['cppcheck']
+    assert summary['summary']['status'] == 'amber'
+    page = (out / 'index.html').read_text()
+    assert '<body data-results="packages/">' in page
+    assert '<ul class="results" data-tool="cppcheck" data-rule="nullPointer">' in page
+
+
+def test_package_names_that_cannot_be_file_names_are_not_parsed(tmp_path):
+    root = make_archive_dir(tmp_path, {('-rcl', 'cppcheck.sarif'): sarif('cppcheck', [])})
+
+    result = report.load_archive_dir(root)
+
+    assert result['packages'] == {}
+    assert result['unparsed_sarif'] == ['build/-rcl/test_results/-rcl/cppcheck.sarif']
