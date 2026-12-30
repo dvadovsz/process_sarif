@@ -22,6 +22,7 @@ import os
 import pathlib
 import tarfile
 import tempfile
+import tomllib
 
 from .sarif import SarifFile
 
@@ -81,11 +82,16 @@ def rule_name(tool: str, result) -> str:
     return str(result.ruleId or result.message)
 
 
+def config_errors(tool: str, counts: dict) -> int:
+    """Return how many of a tool's results in one package are about its own setup."""
+    return sum(n for rule, n in counts['rules'].items() if (tool, rule) in CONFIG_RULES)
+
+
 def status(tool: str, counts) -> tuple:
     """Return (css class, short label) for one tool's results in one package."""
     if counts is None:
         return 'none', 'not run'
-    config = sum(n for rule, n in counts['rules'].items() if (tool, rule) in CONFIG_RULES)
+    config = config_errors(tool, counts)
     findings = counts['results'] - config
     if findings:
         return 'findings', f'{findings} finding' + ('s' if findings != 1 else '')
@@ -113,6 +119,67 @@ def add_deltas(report: dict, previous: dict) -> None:
                 counts['delta'] = counts['results'] - before[tool]['results']
 
 
+def load_known_issues(path: str) -> dict:
+    """Read a TOML file of [[finding]] and [[gap]] tables, each linked to an issue."""
+    with open(path, 'rb') as f:
+        data = tomllib.load(f)
+    required = {'finding': ('package', 'tool', 'rule', 'title', 'url'), 'gap': ('title',)}
+    for kind, keys in required.items():
+        for entry in data.get(kind, []):
+            missing = [key for key in keys if key not in entry]
+            if missing:
+                raise ValueError(f'{path}: a [[{kind}]] entry is missing {", ".join(missing)}')
+    return {'findings': data.get('finding', []), 'gaps': data.get('gap', [])}
+
+
+def add_known_issues(report: dict, known: dict) -> None:
+    """Record, for each tracked finding, how many matching results this archive has."""
+    findings = []
+    for issue in known['findings']:
+        counts = report['packages'].get(issue['package'], {}).get(issue['tool'])
+        present = counts['rules'].get(issue['rule'], 0) if counts else 0
+        findings.append({**issue, 'present': present})
+    report['known_issues'] = {'findings': findings, 'gaps': known['gaps']}
+
+
+def summarize(report: dict) -> dict:
+    """Return an overall red, amber, or green status and the checks it is worst of."""
+    known = report.get('known_issues', {'findings': [], 'gaps': []})
+    tracked = sum(1 for issue in known['findings'] if issue['present'])
+    findings = config = delta = 0
+    finding_packages = config_packages = 0
+    for entry in report['packages'].values():
+        has_findings = has_config = False
+        for tool, counts in entry.items():
+            css, _ = status(tool, counts)
+            n_config = config_errors(tool, counts)
+            findings += counts['results'] - n_config
+            config += n_config
+            delta += counts.get('delta', 0)
+            has_findings |= css == 'findings'
+            has_config |= n_config > 0
+        finding_packages += has_findings
+        config_packages += has_config
+    checks = [
+        {'name': 'Tracked defects', 'status': 'red' if tracked else 'green',
+         'detail': f'{tracked} of {len(known["findings"])} tracked findings still present'},
+        {'name': 'Unparseable SARIF', 'status': 'red' if report['unparsed_sarif'] else 'green',
+         'detail': f'{len(report["unparsed_sarif"])} files'},
+        {'name': 'Findings', 'status': 'amber' if findings else 'green',
+         'detail': f'{findings} in {finding_packages} packages'},
+        {'name': 'Analyzer setup', 'status': 'amber' if config else 'green',
+         'detail': f'{config} config errors in {config_packages} packages'},
+        {'name': 'Known analysis gaps', 'status': 'amber' if known['gaps'] else 'green',
+         'detail': f'{len(known["gaps"])} listed'},
+    ]
+    if 'previous_timestamp' in report:
+        checks.append({'name': 'Change since the previous archive',
+                       'status': 'amber' if delta > 0 else 'green',
+                       'detail': f'{delta:+d} results across all tools'})
+    order = ('green', 'amber', 'red')
+    return {'status': max((c['status'] for c in checks), key=order.index), 'checks': checks}
+
+
 def tool_totals(report: dict) -> dict:
     """Return, per tool, the packages it produced SARIF for and its total result count."""
     totals = {tool: {'packages': 0, 'results': 0, 'status': Counter()}
@@ -132,6 +199,11 @@ def render_html(report: dict) -> str:
     esc = html.escape
     tools = report['tools']
     totals = tool_totals(report)
+    known = report.get('known_issues', {'findings': [], 'gaps': []})
+    tracked = Counter()
+    for issue in known['findings']:
+        if issue['present']:
+            tracked[(issue['package'], issue['tool'])] += 1
     rows = []
     for package, entry in sorted(report['packages'].items()):
         cells = []
@@ -144,6 +216,8 @@ def render_html(report: dict) -> str:
             delta = counts.get('delta')
             delta_txt = '' if not delta else f' <small>({delta:+d})</small>'
             top = ', '.join(f'{esc(rule)}: {n}' for rule, n in list(counts['rules'].items())[:5])
+            if tracked[(package, tool)]:
+                css, label = 'tracked', f'{label}, {tracked[(package, tool)]} tracked'
             cells.append(f'<td class="{css}" title="{top}">{label}{delta_txt}</td>')
         rows.append(f'<tr><th>{esc(package)}</th>{"".join(cells)}</tr>')
     summary = ''.join(
@@ -153,6 +227,20 @@ def render_html(report: dict) -> str:
         + '</tr>'
         for tool, t in totals.items())
     unparsed = ''.join(f'<li>{esc(p)}</li>' for p in report['unparsed_sarif'])
+    summary_info = report.get('summary') or summarize(report)
+    checks = ''.join(
+        f'<tr><th>{esc(c["name"])}</th><td class="{c["status"]}">{c["status"]}</td>'
+        f'<td>{esc(c["detail"])}</td></tr>' for c in summary_info['checks'])
+
+    def link(issue):
+        title = esc(issue['title'])
+        return f'<a href="{esc(issue["url"])}">{title}</a>' if issue.get('url') else title
+    known_findings = ''.join(
+        f'<tr><td class="{"tracked" if i["present"] else "clean"}">'
+        f'{"present" if i["present"] else "not seen"}</td><td>{esc(i["package"])}</td>'
+        f'<td>{esc(i["tool"])}</td><td>{esc(i["rule"])}</td><td>{i["present"]}</td>'
+        f'<td>{link(i)}</td></tr>' for i in known['findings'])
+    known_gaps = ''.join(f'<li>{link(gap)}</li>' for gap in known['gaps'])
     header = ''.join(f'<th>{esc(tool)}</th>' for tool in tools)
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -164,7 +252,10 @@ body {{ font-family: sans-serif; margin: 2em; }}
 table {{ border-collapse: collapse; margin-bottom: 2em; }}
 th, td {{ border: 1px solid #ccc; padding: 0.3em 0.6em; text-align: right; }}
 th {{ text-align: left; }}
-td.clean, span.clean {{ background: #d9ead3; }}
+td.clean, span.clean, .green {{ background: #d9ead3; }}
+td.tracked, span.tracked, .red {{ background: #f4cccc; }}
+.amber {{ background: #fce5cd; }}
+p.banner {{ font-size: 1.3em; padding: 0.4em 0.8em; display: inline-block; }}
 td.findings, span.findings {{ background: #fce5cd; }}
 td.config, span.config {{ background: #fff2cc; }}
 td.none, span.none {{ background: #eeeeee; color: #666; }}
@@ -173,6 +264,24 @@ span {{ padding: 0 0.3em; }}
 </head>
 <body>
 <h1>Space ROS static analysis results</h1>
+<p class="banner {summary_info['status']}"><strong>Status: {summary_info['status']}</strong></p>
+<table>
+{checks}
+</table>
+<details>
+<summary>Known issues: {len(known['findings'])} tracked findings,
+{len(known['gaps'])} analysis gaps</summary>
+<h3>Tracked findings</h3>
+<p>Findings that already have an issue. <span class="tracked">present</span> means this archive
+still has the finding.</p>
+<table>
+<tr><th>Status</th><th>Package</th><th>Tool</th><th>Rule</th><th>Results</th><th>Issue</th></tr>
+{known_findings or '<tr><td colspan="6">none</td></tr>'}
+</table>
+<h3>Analysis gaps</h3>
+<p>Reasons this page under-reports.</p>
+<ul>{known_gaps or '<li>none</li>'}</ul>
+</details>
 <p>Build results archive {esc(report['timestamp'] or 'with no timestamp')}.
 Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 <p>Test command: <code>{esc(report['test_command'] or 'unknown')}</code></p>
@@ -186,6 +295,7 @@ Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 <p>Each cell is one tool on one package: <span class="clean">no findings</span>,
 <span class="findings">findings</span> in the code,
 <span class="config">config errors</span> when the tool reported only problems with its own setup,
+<span class="tracked">tracked</span> when a finding with an open issue is still present,
 or <span class="none">not run</span> when there is no parseable SARIF from that tool
 (see the list below). The change in result count since the previous archive is in brackets.
 Hover a cell for its most frequent rules.</p>
@@ -209,12 +319,16 @@ def main(argv=None):
     parser.add_argument('archive', help='build results archive (.tar.bz2) or extracted directory')
     parser.add_argument('-o', '--output', default='report', help='output directory')
     parser.add_argument('--previous', help='report.json from an earlier archive, for deltas')
+    parser.add_argument('--known-issues', help='TOML file of tracked findings and analysis gaps')
     args = parser.parse_args(argv)
 
     report = load_archive(args.archive)
     if args.previous:
         with open(args.previous) as f:
             add_deltas(report, json.load(f))
+    if args.known_issues:
+        add_known_issues(report, load_known_issues(args.known_issues))
+    report['summary'] = summarize(report)
     os.makedirs(args.output, exist_ok=True)
     with open(os.path.join(args.output, 'report.json'), 'w', encoding='utf-8') as f:
         json.dump(report, f, indent=2, sort_keys=True)

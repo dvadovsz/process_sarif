@@ -16,8 +16,9 @@ import io
 import json
 import tarfile
 
-from process_sarif import report
 import pytest
+
+from process_sarif import report
 
 
 def sarif(tool, rule_ids):
@@ -214,3 +215,81 @@ def test_cobra_rules_are_named_by_message(tmp_path):
     result = report.load_archive_dir(root)
 
     assert result['packages']['rcl']['Cobra']['rules'] == {'R17': 2, 'R4': 1}
+
+
+KNOWN = """
+[[finding]]
+package = "rclcpp"
+tool = "cppcheck"
+rule = "danglingLifetime"
+title = "Dangling lifetime in rclcpp"
+url = "https://github.com/ros2/rclcpp/issues/1"
+
+[[finding]]
+package = "rcl"
+tool = "cppcheck"
+rule = "nullPointer"
+title = "Fixed null pointer"
+url = "https://github.com/ros2/rcl/issues/2"
+
+[[gap]]
+title = "IKOS is excluded from the nightly tests"
+url = "https://github.com/space-ros/stacks/issues/104"
+"""
+
+
+def test_known_issues_mark_tracked_findings_and_make_the_summary_red(tmp_path):
+    known_path = tmp_path / 'known_issues.toml'
+    known_path.write_text(KNOWN)
+    root = make_archive_dir(tmp_path / 'archive', {
+        ('rclcpp', 'cppcheck.sarif'): sarif('cppcheck', ['danglingLifetime', 'missingReturn']),
+        ('rcl', 'cppcheck.sarif'): sarif('cppcheck', []),
+    })
+    result = report.load_archive_dir(root)
+
+    report.add_known_issues(result, report.load_known_issues(str(known_path)))
+    summary = report.summarize(result)
+    page = report.render_html(result)
+
+    present = {i['package']: i['present'] for i in result['known_issues']['findings']}
+    assert present == {'rclcpp': 1, 'rcl': 0}
+    assert summary['status'] == 'red'
+    assert summary['checks'][0] == {'name': 'Tracked defects', 'status': 'red',
+                                    'detail': '1 of 2 tracked findings still present'}
+    cell = ('<td class="tracked" title="danglingLifetime: 1, missingReturn: 1">'
+            '2 findings, 1 tracked')
+    assert cell in page
+    assert '<a href="https://github.com/space-ros/stacks/issues/104">IKOS is excluded' in page
+
+
+def test_summary_is_green_only_with_nothing_to_report(tmp_path):
+    root = make_archive_dir(tmp_path, {('rcl', 'cppcheck.sarif'): sarif('cppcheck', [])})
+    result = report.load_archive_dir(root)
+
+    assert report.summarize(result)['status'] == 'green'
+
+    result['packages']['rcl']['cppcheck'] = {'results': 2, 'rules': {'misra-config': 2}}
+    summary = report.summarize(result)
+    assert summary['status'] == 'amber'
+    assert {c['name']: c['detail'] for c in summary['checks']}['Analyzer setup'] == \
+        '2 config errors in 1 packages'
+
+
+def test_known_issues_reject_an_entry_without_required_keys(tmp_path):
+    known_path = tmp_path / 'known_issues.toml'
+    known_path.write_text('[[finding]]\npackage = "rcl"\n')
+
+    with pytest.raises(ValueError, match='missing tool, rule, title, url'):
+        report.load_known_issues(str(known_path))
+
+
+def test_summary_reports_the_change_since_the_previous_archive(tmp_path):
+    root = make_archive_dir(tmp_path, {('rcl', 'cppcheck.sarif'): sarif('cppcheck', ['a', 'b'])})
+    result = report.load_archive_dir(root)
+    previous = {'timestamp': 'x', 'packages': {'rcl': {'cppcheck': {'results': 1}}}}
+    report.add_deltas(result, previous)
+
+    change = report.summarize(result)['checks'][-1]
+
+    assert change == {'name': 'Change since the previous archive', 'status': 'amber',
+                      'detail': '+1 results across all tools'}
