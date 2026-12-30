@@ -184,10 +184,10 @@ def _rule_block(package, tool, rule, n, counts, docs, tracked, report, config):
         text = esc(doc['text'])
         if doc.get('url'):
             text += f' (<a href="{esc(doc["url"])}">documentation</a>)'
+    elif info:
+        text = f'Tool documentation: <a href="{esc(info)}">{esc(info)}</a>.'
     else:
-        text = 'No documentation found for this rule.'
-        if info:
-            text += f' The tool is documented at <a href="{esc(info)}">{esc(info)}</a>.'
+        text = ''
     examples = counts['examples'].get(rule, [])
     items = []
     for example in examples:
@@ -218,4 +218,5 @@ def _rule_block(package, tool, rule, n, counts, docs, tracked, report, config):
                   '</details>')
     css = 'tracked' if issue else 'config' if config else 'findings'
     return (f'<div class="rule"><h4><span class="{css}">{esc(tool)} {esc(rule)}</span>: {n}</h4>\n'
-            f'<p>{text}</p>\n<ul>{"".join(items)}{more}</ul>\n<p>{action}</p></div>\n')
+            + (f'<p>{text}</p>\n' if text else '')
+            + f'<ul>{"".join(items)}{more}</ul>\n<p>{action}</p></div>\n')

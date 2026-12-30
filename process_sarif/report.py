@@ -20,6 +20,7 @@ import html
 import json
 import os
 import pathlib
+import re
 import tarfile
 import tempfile
 import tomllib
@@ -28,6 +29,11 @@ from . import findings as details
 from .sarif import SarifFile
 
 REPORT_VERSION = 1
+
+# Column order: the license check first, because a missing license blocks any reuse; then Cobra,
+# whose JPL rules come from flight software practice; then the style checks; and cppcheck last,
+# because most of its results in Space ROS are MISRA add-on setup errors. Other tools follow.
+TOOL_ORDER = ('ament_copyright', 'Cobra', 'cpplint', 'uncrustify', 'cppcheck')
 
 # Rules that report a problem with the analyzer's own setup rather than with the code.
 CONFIG_RULES = {('cppcheck', 'misra-config')}
@@ -221,8 +227,8 @@ def summarize(report: dict) -> dict:
 
 
 def ordered_tools(report: dict) -> list:
-    """Return the report's tools in its tool_order, then any others alphabetically."""
-    order = [tool for tool in report.get('tool_order', []) if tool in report['tools']]
+    """Return the report's tools in TOOL_ORDER, then any others alphabetically."""
+    order = [tool for tool in TOOL_ORDER if tool in report['tools']]
     return order + [tool for tool in report['tools'] if tool not in order]
 
 
@@ -323,7 +329,7 @@ repository, it opens one in Space ROS instead.</li>
 status red until a later archive no longer has it.</li>
 </ol>"""
     header = ''.join(f'<th>{esc(tool)}</th>' for tool in tools)
-    return f"""<!DOCTYPE html>
+    page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -418,6 +424,9 @@ document.getElementById('collapse-all').onclick = () => toggles.forEach(b => set
 </body>
 </html>
 """
+    # External links open in a new tab, so the report stays open.
+    new_tab = r'<a target="_blank" rel="noopener noreferrer" href="\1'
+    return re.sub(r'<a href="(https?://)', new_tab, page)
 
 
 def _count(n: int, noun: str) -> str:
@@ -438,8 +447,6 @@ def main(argv=None):
     parser.add_argument('--report-url', help='public URL of this report, quoted in new issues')
     parser.add_argument('--known-issues-url', help='where to edit the known issues file')
     parser.add_argument('--rerun-url', help='where to regenerate the report')
-    parser.add_argument('--tool-order', default='',
-                        help='comma-separated tools to show first, in this order')
     args = parser.parse_args(argv)
 
     report = load_archive(args.archive)
@@ -451,7 +458,6 @@ def main(argv=None):
     if args.rule_docs:
         report['rule_docs'] = details.load_rule_docs(args.rule_docs)
     report['report_url'] = args.report_url
-    report['tool_order'] = [tool for tool in args.tool_order.split(',') if tool]
     report['links'] = {'known_issues': args.known_issues_url, 'rerun': args.rerun_url}
     report['summary'] = summarize(report)
     os.makedirs(args.output, exist_ok=True)

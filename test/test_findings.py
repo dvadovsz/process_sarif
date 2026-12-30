@@ -128,8 +128,8 @@ def test_detail_explains_documented_and_undocumented_rules(tmp_path):
 
     cwe = 'https://cwe.mitre.org/data/definitions/562.html'
     assert f'Uses a gone object. (<a href="{cwe}">' in page
-    assert ('No documentation found for this rule. The tool is documented at '
-            '<a href="https://example.com/cppcheck">') in page
+    assert 'Tool documentation: <a href="https://example.com/cppcheck">' in page
+    assert 'No documentation found' not in page
     assert 'href="https://github.com/ros2/rclcpp/issues?q=is%3Aissue%20oddRule"' in page
     assert 'url = &quot;&lt;the issue URL&gt;&quot;' in page
 

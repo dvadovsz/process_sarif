@@ -261,7 +261,8 @@ def test_known_issues_mark_tracked_findings_and_make_the_summary_red(tmp_path):
     cell = ('<td class="tracked" title="danglingLifetime: 1, missingReturn: 1">'
             '2 findings, 1 tracked')
     assert cell in page
-    assert '<a href="https://github.com/space-ros/stacks/issues/104">IKOS is excluded' in page
+    assert ('<a target="_blank" rel="noopener noreferrer" '
+            'href="https://github.com/space-ros/stacks/issues/104">IKOS is excluded') in page
 
 
 def test_summary_is_green_only_with_nothing_to_report(tmp_path):
@@ -362,7 +363,8 @@ def test_known_issue_text_is_escaped(tmp_path):
 
     page = report.render_html(result)
 
-    assert ('<a href="https://example.com/?a=1&amp;b=&quot;2&quot;">'
+    assert ('<a target="_blank" rel="noopener noreferrer" '
+            'href="https://example.com/?a=1&amp;b=&quot;2&quot;">'
             'a &quot;quoted&quot; &lt;b&gt;gap&lt;/b&gt;</a>') in page
 
 
@@ -382,14 +384,27 @@ def test_findings_open_inline_under_their_package_row(tmp_path):
     assert 'cppcheck nullPointer' in page[detail_row:page.index('<tr><th>rcutils</th>')]
 
 
-def test_tool_order_puts_listed_tools_first_and_the_rest_after(tmp_path):
+def test_tools_follow_the_fixed_order_and_unknown_tools_come_last(tmp_path):
     root = make_archive_dir(tmp_path, {
         ('rcl', 'a.sarif'): sarif('cppcheck', []),
         ('rcl', 'b.sarif'): sarif('ament_copyright', []),
         ('rcl', 'c.sarif'): sarif('Cobra', []),
+        ('rcl', 'd.sarif'): sarif('clang-tidy', []),
     })
     result = report.load_archive_dir(root)
-    result['tool_order'] = ['ament_copyright', 'missing_tool']
 
-    assert report.ordered_tools(result) == ['ament_copyright', 'Cobra', 'cppcheck']
-    assert '<th>ament_copyright</th><th>Cobra</th><th>cppcheck</th>' in report.render_html(result)
+    assert report.ordered_tools(result) == ['ament_copyright', 'Cobra', 'cppcheck', 'clang-tidy']
+    header = '<th>ament_copyright</th><th>Cobra</th><th>cppcheck</th><th>clang-tidy</th>'
+    assert header in report.render_html(result)
+
+
+def test_only_external_links_open_in_a_new_tab(tmp_path):
+    root = make_archive_dir(tmp_path, {('rcl', 'a.sarif'): sarif('cppcheck', [])})
+    result = report.load_archive_dir(root)
+    report.add_known_issues(result, {'findings': [], 'gaps': [
+        {'title': 'gap', 'url': 'https://example.com/gap'}]})
+
+    page = report.render_html(result)
+
+    assert '<a target="_blank" rel="noopener noreferrer" href="https://example.com/gap">' in page
+    assert '<a href="https://' not in page
