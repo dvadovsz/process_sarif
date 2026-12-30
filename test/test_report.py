@@ -254,8 +254,9 @@ def test_known_issues_mark_tracked_findings_and_make_the_summary_red(tmp_path):
     present = {i['package']: i['present'] for i in result['known_issues']['findings']}
     assert present == {'rclcpp': 1, 'rcl': 0}
     assert summary['status'] == 'red'
-    assert summary['checks'][0] == {'name': 'Tracked defects', 'status': 'red',
-                                    'detail': '1 of 2 tracked findings still present'}
+    checks = {c['name']: c for c in summary['checks']}
+    assert checks['Tracked defects'] == {'name': 'Tracked defects', 'status': 'red',
+                                         'detail': '1 of 2 tracked findings still present'}
     cell = ('<td class="tracked" title="danglingLifetime: 1, missingReturn: 1">'
             '2 findings, 1 tracked')
     assert cell in page
@@ -272,7 +273,7 @@ def test_summary_is_green_only_with_nothing_to_report(tmp_path):
     summary = report.summarize(result)
     assert summary['status'] == 'amber'
     assert {c['name']: c['detail'] for c in summary['checks']}['Analyzer setup'] == \
-        '2 config errors in 1 packages'
+        '2 config errors in 1 package'
 
 
 def test_known_issues_reject_an_entry_without_required_keys(tmp_path):
@@ -289,7 +290,76 @@ def test_summary_reports_the_change_since_the_previous_archive(tmp_path):
     previous = {'timestamp': 'x', 'packages': {'rcl': {'cppcheck': {'results': 1}}}}
     report.add_deltas(result, previous)
 
-    change = report.summarize(result)['checks'][-1]
+    checks = {c['name']: c for c in report.summarize(result)['checks']}
 
-    assert change == {'name': 'Change since the previous archive', 'status': 'amber',
-                      'detail': '+1 results across all tools'}
+    assert checks['Change since the previous archive'] == {
+        'name': 'Change since the previous archive', 'status': 'amber',
+        'detail': '1 more results where counts went up, +1 net across all tools'}
+
+
+def test_an_increase_is_not_hidden_by_a_decrease_elsewhere(tmp_path):
+    root = make_archive_dir(tmp_path, {
+        ('a', 'cppcheck.sarif'): sarif('cppcheck', ['x'] * 6),
+        ('b', 'cppcheck.sarif'): sarif('cppcheck', []),
+    })
+    result = report.load_archive_dir(root)
+    previous = {'timestamp': 'x', 'packages': {'a': {'cppcheck': {'results': 1}},
+                                               'b': {'cppcheck': {'results': 5}}}}
+    report.add_deltas(result, previous)
+
+    checks = {c['name']: c for c in report.summarize(result)['checks']}
+
+    assert checks['Change since the previous archive']['status'] == 'amber'
+    assert checks['Change since the previous archive']['detail'] == \
+        '5 more results where counts went up, +0 net across all tools'
+
+
+def test_an_archive_with_no_parsed_sarif_is_red(tmp_path):
+    root = make_archive_dir(tmp_path, {('rcl', 'cppcheck.sarif'): ''})
+    result = report.load_archive_dir(root)
+
+    summary = report.summarize(result)
+
+    assert summary['status'] == 'red'
+    assert {c['name']: c['status'] for c in summary['checks']}['Analyzers run'] == 'red'
+
+
+def test_a_tracked_finding_whose_tool_did_not_run_is_not_reported_as_fixed(tmp_path):
+    known_path = tmp_path / 'known_issues.toml'
+    known_path.write_text(KNOWN)
+    root = make_archive_dir(tmp_path / 'archive', {
+        ('rcl', 'cppcheck.sarif'): sarif('cppcheck', []),
+    })
+    result = report.load_archive_dir(root)
+
+    report.add_known_issues(result, report.load_known_issues(str(known_path)))
+    checks = {c['name']: c for c in report.summarize(result)['checks']}
+    page = report.render_html(result)
+
+    present = {i['package']: i['present'] for i in result['known_issues']['findings']}
+    assert present == {'rclcpp': None, 'rcl': 0}
+    assert checks['Tracked findings not checked']['status'] == 'amber'
+    assert '<td class="none">not run</td><td>rclcpp</td>' in page
+
+
+def test_known_issues_reject_unknown_tables_and_non_https_links(tmp_path):
+    known_path = tmp_path / 'known_issues.toml'
+    known_path.write_text('[[findings]]\ntitle = "typo"\n')
+    with pytest.raises(ValueError, match='unknown tables findings'):
+        report.load_known_issues(str(known_path))
+
+    known_path.write_text('[[gap]]\ntitle = "x"\nurl = "javascript:alert(1)"\n')
+    with pytest.raises(ValueError, match='not an https:// link'):
+        report.load_known_issues(str(known_path))
+
+
+def test_known_issue_text_is_escaped(tmp_path):
+    root = make_archive_dir(tmp_path, {('rcl', 'cppcheck.sarif'): sarif('cppcheck', [])})
+    result = report.load_archive_dir(root)
+    report.add_known_issues(result, {'findings': [], 'gaps': [
+        {'title': 'a "quoted" <b>gap</b>', 'url': 'https://example.com/?a=1&b="2"'}]})
+
+    page = report.render_html(result)
+
+    assert ('<a href="https://example.com/?a=1&amp;b=&quot;2&quot;">'
+            'a &quot;quoted&quot; &lt;b&gt;gap&lt;/b&gt;</a>') in page

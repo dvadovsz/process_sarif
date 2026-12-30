@@ -94,9 +94,9 @@ def status(tool: str, counts) -> tuple:
     config = config_errors(tool, counts)
     findings = counts['results'] - config
     if findings:
-        return 'findings', f'{findings} finding' + ('s' if findings != 1 else '')
+        return 'findings', _count(findings, 'finding')
     if config:
-        return 'config', f'{config} config error' + ('s' if config != 1 else '')
+        return 'config', _count(config, 'config error')
     return 'clean', 'no findings'
 
 
@@ -124,20 +124,29 @@ def load_known_issues(path: str) -> dict:
     with open(path, 'rb') as f:
         data = tomllib.load(f)
     required = {'finding': ('package', 'tool', 'rule', 'title', 'url'), 'gap': ('title',)}
+    unknown = set(data) - set(required)
+    if unknown:
+        raise ValueError(f'{path}: unknown tables {", ".join(sorted(unknown))}')
     for kind, keys in required.items():
         for entry in data.get(kind, []):
             missing = [key for key in keys if key not in entry]
             if missing:
                 raise ValueError(f'{path}: a [[{kind}]] entry is missing {", ".join(missing)}')
+            if 'url' in entry and not entry['url'].startswith('https://'):
+                raise ValueError(f'{path}: {entry["url"]} is not an https:// link')
     return {'findings': data.get('finding', []), 'gaps': data.get('gap', [])}
 
 
 def add_known_issues(report: dict, known: dict) -> None:
-    """Record, for each tracked finding, how many matching results this archive has."""
+    """Record, for each tracked finding, how many matching results this archive has.
+
+    present is None when the finding's tool produced no SARIF for its package, so the archive
+    cannot say whether the finding is still there.
+    """
     findings = []
     for issue in known['findings']:
         counts = report['packages'].get(issue['package'], {}).get(issue['tool'])
-        present = counts['rules'].get(issue['rule'], 0) if counts else 0
+        present = counts['rules'].get(issue['rule'], 0) if counts else None
         findings.append({**issue, 'present': present})
     report['known_issues'] = {'findings': findings, 'gaps': known['gaps']}
 
@@ -146,7 +155,8 @@ def summarize(report: dict) -> dict:
     """Return an overall red, amber, or green status and the checks it is worst of."""
     known = report.get('known_issues', {'findings': [], 'gaps': []})
     tracked = sum(1 for issue in known['findings'] if issue['present'])
-    findings = config = delta = 0
+    unchecked = sum(1 for issue in known['findings'] if issue['present'] is None)
+    findings = config = delta = increase = 0
     finding_packages = config_packages = 0
     for entry in report['packages'].values():
         has_findings = has_config = False
@@ -156,26 +166,33 @@ def summarize(report: dict) -> dict:
             findings += counts['results'] - n_config
             config += n_config
             delta += counts.get('delta', 0)
+            increase += max(counts.get('delta', 0), 0)
             has_findings |= css == 'findings'
             has_config |= n_config > 0
         finding_packages += has_findings
         config_packages += has_config
+    analyzed = sum(1 for entry in report['packages'].values() if entry)
     checks = [
+        {'name': 'Analyzers run', 'status': 'green' if analyzed else 'red',
+         'detail': f'{_count(len(report["tools"]), "tool")} on {_count(analyzed, "package")}'},
         {'name': 'Tracked defects', 'status': 'red' if tracked else 'green',
          'detail': f'{tracked} of {len(known["findings"])} tracked findings still present'},
+        {'name': 'Tracked findings not checked', 'status': 'amber' if unchecked else 'green',
+         'detail': f'{unchecked} whose tool did not run on their package'},
         {'name': 'Unparseable SARIF', 'status': 'red' if report['unparsed_sarif'] else 'green',
          'detail': f'{len(report["unparsed_sarif"])} files'},
         {'name': 'Findings', 'status': 'amber' if findings else 'green',
-         'detail': f'{findings} in {finding_packages} packages'},
+         'detail': f'{findings} in {_count(finding_packages, "package")}'},
         {'name': 'Analyzer setup', 'status': 'amber' if config else 'green',
-         'detail': f'{config} config errors in {config_packages} packages'},
+         'detail': f'{_count(config, "config error")} in {_count(config_packages, "package")}'},
         {'name': 'Known analysis gaps', 'status': 'amber' if known['gaps'] else 'green',
          'detail': f'{len(known["gaps"])} listed'},
     ]
     if 'previous_timestamp' in report:
         checks.append({'name': 'Change since the previous archive',
-                       'status': 'amber' if delta > 0 else 'green',
-                       'detail': f'{delta:+d} results across all tools'})
+                       'status': 'amber' if increase else 'green',
+                       'detail': f'{increase} more results where counts went up, '
+                                 f'{delta:+d} net across all tools'})
     order = ('green', 'amber', 'red')
     return {'status': max((c['status'] for c in checks), key=order.index), 'checks': checks}
 
@@ -235,11 +252,16 @@ def render_html(report: dict) -> str:
     def link(issue):
         title = esc(issue['title'])
         return f'<a href="{esc(issue["url"])}">{title}</a>' if issue.get('url') else title
+
+    def finding_status(issue):
+        if issue['present'] is None:
+            return 'none', 'not run'
+        return ('tracked', 'present') if issue['present'] else ('clean', 'not seen')
     known_findings = ''.join(
-        f'<tr><td class="{"tracked" if i["present"] else "clean"}">'
-        f'{"present" if i["present"] else "not seen"}</td><td>{esc(i["package"])}</td>'
-        f'<td>{esc(i["tool"])}</td><td>{esc(i["rule"])}</td><td>{i["present"]}</td>'
-        f'<td>{link(i)}</td></tr>' for i in known['findings'])
+        '<tr><td class="{0}">{1}</td>'.format(*finding_status(i))
+        + f'<td>{esc(i["package"])}</td><td>{esc(i["tool"])}</td><td>{esc(i["rule"])}</td>'
+        f'<td>{"" if i["present"] is None else i["present"]}</td><td>{link(i)}</td></tr>'
+        for i in known['findings'])
     known_gaps = ''.join(f'<li>{link(gap)}</li>' for gap in known['gaps'])
     header = ''.join(f'<th>{esc(tool)}</th>' for tool in tools)
     return f"""<!DOCTYPE html>
@@ -273,7 +295,8 @@ span {{ padding: 0 0.3em; }}
 {len(known['gaps'])} analysis gaps</summary>
 <h3>Tracked findings</h3>
 <p>Findings that already have an issue. <span class="tracked">present</span> means this archive
-still has the finding.</p>
+still has the finding, <span class="clean">not seen</span> that it does not, and
+<span class="none">not run</span> that the tool produced no SARIF for that package.</p>
 <table>
 <tr><th>Status</th><th>Package</th><th>Tool</th><th>Rule</th><th>Results</th><th>Issue</th></tr>
 {known_findings or '<tr><td colspan="6">none</td></tr>'}
@@ -308,6 +331,10 @@ Hover a cell for its most frequent rules.</p>
 </body>
 </html>
 """
+
+
+def _count(n: int, noun: str) -> str:
+    return f'{n} {noun}' + ('s' if n != 1 else '')
 
 
 def _read(path: pathlib.Path):
