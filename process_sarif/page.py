@@ -22,25 +22,40 @@ from . import findings as details
 
 esc = html.escape
 
+# Colors follow the system's light or dark setting.
 STYLE = """
-body { font-family: sans-serif; margin: 2em; }
+:root {
+  color-scheme: light dark;
+  --fg: #000; --bg: #fff; --border: #ccc; --muted: #666; --link: #1155cc; --detail: #fafafa;
+  --clean: #d9ead3; --findings: #fce5cd; --config: #fff2cc; --none: #eeeeee; --red: #f4cccc;
+  --new: #cfe2f3;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --fg: #ddd; --bg: #1e1e1e; --border: #444; --muted: #aaa; --link: #8ab4f8; --detail: #262626;
+    --clean: #274e13; --findings: #783f04; --config: #6b5100; --none: #333; --red: #660000;
+    --new: #073763;
+  }
+}
+body { font-family: sans-serif; margin: 2em; color: var(--fg); background: var(--bg); }
+a { color: var(--link); }
 table { border-collapse: collapse; margin-bottom: 2em; }
-th, td { border: 1px solid #ccc; padding: 0.3em 0.6em; text-align: right; }
+th, td { border: 1px solid var(--border); padding: 0.3em 0.6em; text-align: right; }
 th { text-align: left; }
-td.clean, span.clean, .green { background: #d9ead3; }
-td.tracked, span.tracked, .red { background: #f4cccc; }
-.amber { background: #fce5cd; }
+td.clean, span.clean, .green { background: var(--clean); }
+td.tracked, span.tracked, .red { background: var(--red); }
+.amber { background: var(--findings); }
 p.banner { font-size: 1.3em; padding: 0.4em 0.8em; display: inline-block; }
-td.findings, span.findings { background: #fce5cd; }
-td.config, span.config { background: #fff2cc; }
-td.none, span.none { background: #eeeeee; color: #666; }
+td.findings, span.findings { background: var(--findings); }
+td.config, span.config { background: var(--config); }
+td.none, span.none { background: var(--none); color: var(--muted); }
 span { padding: 0 0.3em; }
 div.rule { margin-left: 1.5em; }
 details.tool > summary, details.changes > summary { font-weight: bold; cursor: pointer; }
-span.new, small.new { background: #cfe2f3; }
-tr.detail > td { text-align: left; background: #fafafa; }
+span.new, small.new { background: var(--new); }
+tr.detail > td { text-align: left; background: var(--detail); }
 button.toggle { background: none; border: none; padding: 0; font: inherit; font-weight: bold;
-  cursor: pointer; color: #1155cc; text-align: left; }
+  cursor: pointer; color: var(--link); text-align: left; }
 button.toggle::before { content: "\\25B8\\00a0"; }
 button.toggle[aria-expanded="true"]::before { content: "\\25BE\\00a0"; }
 details { margin: 0.3em 0; }
