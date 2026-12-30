@@ -119,7 +119,7 @@ def test_detail_explains_documented_and_undocumented_rules(tmp_path):
                             'text': 'Uses a gone object.',
                             'url': 'https://cwe.mitre.org/data/definitions/562.html'}]
 
-    page = findings.render_details(result, {}, '', set())
+    page = ''.join(findings.package_details(result, {}, set()).values())
 
     cwe = 'https://cwe.mitre.org/data/definitions/562.html'
     assert f'Uses a gone object. (<a href="{cwe}">' in page
@@ -135,7 +135,7 @@ def test_file_an_issue_link_carries_the_details(tmp_path):
     ])})
     result['report_url'] = 'https://example.com/report/'
 
-    page = findings.render_details(result, {}, '', set())
+    page = ''.join(findings.package_details(result, {}, set()).values())
     href = html.unescape(page.split('href="https://github.com/ros2/rclcpp/issues/new?')[1]
                          .split('"')[0])
     query = urllib.parse.parse_qs(href)
@@ -155,7 +155,8 @@ def test_config_errors_and_tracked_findings_route_correctly(tmp_path):
     tracked = {('rclcpp', 'cppcheck', 'nullPointer'): {
         'title': 'Null pointer in rclcpp', 'url': 'https://github.com/ros2/rclcpp/issues/9'}}
 
-    page = findings.render_details(result, tracked, '', {('cppcheck', 'misra-config')})
+    config_rules = {('cppcheck', 'misra-config')}
+    page = ''.join(findings.package_details(result, tracked, config_rules).values())
 
     assert f'{findings.DEFAULT_ISSUES}/new?' in page
     assert 'misra-config+in+rclcpp+%28analysis+setup%29' in page

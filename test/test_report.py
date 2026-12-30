@@ -60,7 +60,8 @@ def test_counts_results_per_package_and_tool(tmp_path):
     assert cobra['results'] == 3
     assert cobra['rules'] == {'R0': 2, 'R1': 1}
     assert cobra['levels'] == {'warning': 3}
-    assert result['packages']['rclcpp'] == {'cppcheck': {'results': 0, 'levels': {}, 'rules': {}}}
+    assert result['packages']['rclcpp'] == {
+        'cppcheck': {'results': 0, 'levels': {}, 'rules': {}, 'examples': {}}}
     assert report.tool_totals(result) == {
         'Cobra': {'packages': 1, 'results': 3, 'status': {'findings': 1, 'none': 1}},
         'cppcheck': {'packages': 2, 'results': 1, 'status': {'findings': 1, 'clean': 1}},
@@ -114,7 +115,7 @@ def test_html_marks_tools_that_did_not_run_and_escapes_names(tmp_path):
 
     assert ('<tr><th>rcutils</th><td class="none">not run</td>'
             '<td class="clean" title="">no findings</td></tr>') in page
-    assert '<script>' not in page
+    assert page.count('<script>') == 1  # only the page's own toggle script
     assert '&lt;script&gt;' in page
 
 
@@ -363,3 +364,19 @@ def test_known_issue_text_is_escaped(tmp_path):
 
     assert ('<a href="https://example.com/?a=1&amp;b=&quot;2&quot;">'
             'a &quot;quoted&quot; &lt;b&gt;gap&lt;/b&gt;</a>') in page
+
+
+def test_findings_open_inline_under_their_package_row(tmp_path):
+    root = make_archive_dir(tmp_path, {
+        ('rcl', 'cppcheck.sarif'): sarif('cppcheck', ['nullPointer']),
+        ('rcutils', 'cppcheck.sarif'): sarif('cppcheck', []),
+    })
+
+    page = report.render_html(report.load_archive_dir(root))
+
+    toggle = ('<th><button type="button" class="toggle" aria-expanded="false" '
+              'aria-controls="pkg-rcl">rcl</button></th>')
+    assert toggle in page
+    detail_row = page.index('<tr class="detail" id="pkg-rcl" hidden><td colspan="2">')
+    assert page.index(toggle) < detail_row < page.index('<tr><th>rcutils</th>')
+    assert 'cppcheck nullPointer' in page[detail_row:page.index('<tr><th>rcutils</th>')]

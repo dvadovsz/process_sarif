@@ -137,11 +137,11 @@ def issue_body(package: str, tool: str, rule: str, n: int, doc: Optional[dict],
     return '\n'.join(lines)
 
 
-def render_details(report: dict, tracked: dict, instructions: str, config_rules: set) -> str:
-    """Render the findings detail: one collapsible section per package with findings."""
+def package_details(report: dict, tracked: dict, config_rules: set) -> dict:
+    """Return {package: HTML} listing every rule that reported, for each package with results."""
     esc = html.escape
     docs = {(d['tool'], d['rule']): d for d in report.get('rule_docs', [])}
-    sections = []
+    sections = {}
     for package, entry in sorted(report['packages'].items()):
         blocks = []
         for tool, counts in sorted(entry.items()):
@@ -162,11 +162,8 @@ def render_details(report: dict, tracked: dict, instructions: str, config_rules:
         else:
             where = ('The archive does not show which repository this package comes from. '
                      f'File issues at <a href="{esc(issues)}">{esc(issues)}</a>.')
-        total = sum(counts['results'] for counts in entry.values())
-        sections.append(
-            f'<details id="pkg-{esc(package)}"><summary>{esc(package)}: '
-            f'{total} results</summary>\n<p>{where}</p>\n{"".join(blocks)}</details>')
-    return (f'<h2 id="details">Findings detail</h2>\n{instructions}\n' + '\n'.join(sections))
+        sections[package] = f'<p>{where}</p>\n{"".join(blocks)}'
+    return sections
 
 
 def _rule_block(package, tool, rule, n, counts, docs, tracked, report, config):

@@ -244,6 +244,8 @@ def render_html(report: dict) -> str:
     for issue in known['findings']:
         if issue['present']:
             tracked[(issue['package'], issue['tool'])] += 1
+    tracked_by_rule = {(i['package'], i['tool'], i['rule']): i for i in known['findings']}
+    detail = details.package_details(report, tracked_by_rule, CONFIG_RULES)
     rows = []
     for package, entry in sorted(report['packages'].items()):
         cells = []
@@ -260,9 +262,14 @@ def render_html(report: dict) -> str:
                 css, label = 'tracked', f'{label}, {tracked[(package, tool)]} tracked'
             cells.append(f'<td class="{css}" title="{top}">{label}{delta_txt}</td>')
         name = esc(package)
-        if any(counts['results'] for counts in entry.values()):
-            name = f'<a href="#pkg-{name}">{name}</a>'
-        rows.append(f'<tr><th>{name}</th>{"".join(cells)}</tr>')
+        if package not in detail:
+            rows.append(f'<tr><th>{name}</th>{"".join(cells)}</tr>')
+            continue
+        rows.append(
+            f'<tr><th><button type="button" class="toggle" aria-expanded="false" '
+            f'aria-controls="pkg-{name}">{name}</button></th>{"".join(cells)}</tr>\n'
+            f'<tr class="detail" id="pkg-{name}" hidden><td colspan="{len(tools) + 1}">'
+            f'{detail[package]}</td></tr>')
     summary = ''.join(
         f'<tr><th>{esc(tool)}</th><td>{t["packages"]}</td><td>{t["results"]}</td>'
         + ''.join(f'<td class="{css}">{t["status"][css]}</td>'
@@ -296,9 +303,9 @@ def render_html(report: dict) -> str:
     rerun = 'Regenerate the report'
     if links.get('rerun'):
         rerun = f'<a href="{esc(links["rerun"])}">Regenerate the report</a>'
-    instructions = f"""<p>Each package below lists every rule that reported, what the rule means,
-up to {details.EXAMPLES_PER_RULE} examples linked to the line at the exact commit analyzed, and
-what to do about it. To track a finding:</p>
+    instructions = f"""<p>Opening a package lists every rule that reported in it, what the rule
+means, up to {details.EXAMPLES_PER_RULE} examples linked to the line at the exact commit analyzed,
+and what to do about it. To track a finding:</p>
 <ol>
 <li>Use <em>Search existing issues</em> to check whether it is already reported.</li>
 <li>If it is not, use <em>file an issue</em>. It opens a new issue in the package's repository
@@ -309,8 +316,6 @@ repository, it opens one in Space ROS instead.</li>
 <li>{rerun}. The finding is then marked <span class="tracked">tracked</span> and turns the
 status red until a later archive no longer has it.</li>
 </ol>"""
-    tracked_by_rule = {(i['package'], i['tool'], i['rule']): i for i in known['findings']}
-    detail = details.render_details(report, tracked_by_rule, instructions, CONFIG_RULES)
     header = ''.join(f'<th>{esc(tool)}</th>' for tool in tools)
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -331,6 +336,11 @@ td.config, span.config {{ background: #fff2cc; }}
 td.none, span.none {{ background: #eeeeee; color: #666; }}
 span {{ padding: 0 0.3em; }}
 div.rule {{ margin-left: 1.5em; }}
+tr.detail > td {{ text-align: left; background: #fafafa; }}
+button.toggle {{ background: none; border: none; padding: 0; font: inherit; font-weight: bold;
+  cursor: pointer; color: #1155cc; text-align: left; }}
+button.toggle::before {{ content: "\\25B8\\00a0"; }}
+button.toggle[aria-expanded="true"]::before {{ content: "\\25BE\\00a0"; }}
 details {{ margin: 0.3em 0; }}
 </style>
 </head>
@@ -365,21 +375,42 @@ Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 {summary}
 </table>
 <h2>By package</h2>
-<p>Package names link to their <a href="#details">findings detail</a>. Each cell is one tool on
-one package: <span class="clean">no findings</span>,
+<p>Click a package name to open its findings in place. Each cell is one tool on one package:
+<span class="clean">no findings</span>,
 <span class="findings">findings</span> in the code,
 <span class="config">config errors</span> when the tool reported only problems with its own setup,
 <span class="tracked">tracked</span> when a finding with an open issue is still present,
 or <span class="none">not run</span> when there is no parseable SARIF from that tool
 (see the list below). The change in result count since the previous archive is in brackets.
 Hover a cell for its most frequent rules.</p>
+<details>
+<summary>How to track a finding</summary>
+{instructions}
+</details>
+<p><button type="button" id="expand-all">Open all</button>
+<button type="button" id="collapse-all">Close all</button></p>
 <table>
 <tr><th>Package</th>{header}</tr>
 {''.join(rows)}
 </table>
 <h2>SARIF that could not be parsed</h2>
 <ul>{unparsed or '<li>none</li>'}</ul>
-{detail}
+<script>
+function setOpen(button, open) {{
+  document.getElementById(button.getAttribute('aria-controls')).hidden = !open;
+  button.setAttribute('aria-expanded', open);
+}}
+const toggles = document.querySelectorAll('button.toggle');
+toggles.forEach(b => b.addEventListener('click',
+  () => setOpen(b, b.getAttribute('aria-expanded') !== 'true')));
+document.getElementById('expand-all').onclick = () => toggles.forEach(b => setOpen(b, true));
+document.getElementById('collapse-all').onclick = () => toggles.forEach(b => setOpen(b, false));
+const linked = location.hash && document.querySelector(
+  'button.toggle[aria-controls="' + CSS.escape(location.hash.slice(1)) + '"]');
+if (linked) {{ setOpen(linked, true); linked.scrollIntoView(); }}
+</script>
+<noscript><style>tr.detail {{ display: table-row; }} #expand-all, #collapse-all {{
+  display: none; }}</style></noscript>
 </body>
 </html>
 """
