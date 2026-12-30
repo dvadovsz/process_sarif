@@ -19,7 +19,7 @@ All of the following tools are run with `ros2 run process_sarif <tool_name>` aft
         - `--previous <report.json>` compares with an earlier report of the same report version. A tool that stopped producing SARIF for a package turns the status red. When the earlier report's `packages/` files are beside it, each package also lists the results added and removed since then, matched by tool, rule, file, and message.
         - `--known-issues <file.toml>` lists `[[finding]]` entries that already have an issue and `[[gap]]` entries for known limits of the analysis.
         - `--rule-docs <file.toml>` lists `[[rule]]` entries that say what each rule means.
-        - `--config <file.toml>` sets the title, the workspace source path, the fallback issue tracker, the tool order, and the rules that report analyzer setup errors.
+        - `--config <file.toml>` sets the title, the workspace source path, the fallback issue tracker, the tool order, and the categories results are counted in: which category each tool's rules are in, which categories start hidden on the page, and which are analyzer setup errors rather than findings. See `DEFAULT_CONFIG` in `process_sarif/inputs.py`.
         - `--report-url`, `--known-issues-url`, and `--rerun-url` add links to the page.
     - It refuses an archive with links or devices, or one over the budgets at the top of `process_sarif/reader.py`. A SARIF file it cannot read is listed on the page and turns the status red. It needs Python 3.12.
 
