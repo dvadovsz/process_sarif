@@ -51,12 +51,22 @@ def load_config(path: str) -> dict:
         config[key] = value
     if not config['fallback_issues'].startswith('https://'):
         raise ValueError(f'{path}: fallback_issues is not an https:// link')
-    if not all(isinstance(tool, str) for tool in config['tool_order']):
-        raise ValueError(f'{path}: tool_order must list tool names')
-    for rule in config['config_rules']:
-        if not (isinstance(rule, dict) and set(rule) == {'tool', 'rule'}):
-            raise ValueError(f'{path}: each config_rules entry needs exactly tool and rule')
+    if not config['workspace_src'].endswith('/'):
+        raise ValueError(f'{path}: workspace_src must end with /')
+    tools = config['tool_order']
+    if not all(_name(tool) for tool in tools) or len(set(tools)) != len(tools):
+        raise ValueError(f'{path}: tool_order must list distinct tool names')
+    rules = config['config_rules']
+    if not all(isinstance(rule, dict) and set(rule) == {'tool', 'rule'}
+               and _name(rule['tool']) and _name(rule['rule']) for rule in rules):
+        raise ValueError(f'{path}: each config_rules entry needs exactly a tool and a rule name')
+    if len({(rule['tool'], rule['rule']) for rule in rules}) != len(rules):
+        raise ValueError(f'{path}: config_rules lists a rule twice')
     return config
+
+
+def _name(value) -> bool:
+    return isinstance(value, str) and bool(value)
 
 
 def load_tables(path: str, kinds: tuple) -> dict:
@@ -71,22 +81,26 @@ def load_tables(path: str, kinds: tuple) -> dict:
     if unknown:
         raise ValueError(f'{path}: unknown tables {", ".join(sorted(unknown))}')
     for kind in kinds:
-        required, optional, identity = TABLES[kind]
+        identity = TABLES[kind][2]
         seen = set()
         for entry in data.get(kind, []):
-            missing = [key for key in required if key not in entry]
-            if missing:
-                raise ValueError(f'{path}: a [[{kind}]] entry is missing {", ".join(missing)}')
-            extra = set(entry) - set(required) - set(optional)
-            if extra:
-                raise ValueError(f'{path}: a [[{kind}]] entry has unknown keys '
-                                 f'{", ".join(sorted(extra))}')
-            if not all(isinstance(value, str) for value in entry.values()):
-                raise ValueError(f'{path}: every [[{kind}]] value must be a string')
-            if 'url' in entry and not entry['url'].startswith('https://'):
-                raise ValueError(f'{path}: {entry["url"]} is not an https:// link')
+            _check_entry(path, kind, entry)
             key = tuple(entry[k] for k in identity)
             if key in seen:
                 raise ValueError(f'{path}: duplicate [[{kind}]] entry {key}')
             seen.add(key)
     return {kind: data.get(kind, []) for kind in kinds}
+
+
+def _check_entry(path: str, kind: str, entry: dict) -> None:
+    required, optional, _ = TABLES[kind]
+    missing = [key for key in required if key not in entry]
+    extra = sorted(set(entry) - set(required) - set(optional))
+    if missing or extra:
+        raise ValueError(f'{path}: a [[{kind}]] entry is missing '
+                         f'{", ".join(missing) or "nothing"} and has unknown keys '
+                         f'{", ".join(extra) or "none"}')
+    if not all(isinstance(value, str) for value in entry.values()):
+        raise ValueError(f'{path}: every [[{kind}]] value must be a string')
+    if 'url' in entry and not entry['url'].startswith('https://'):
+        raise ValueError(f'{path}: {entry["url"]} is not an https:// link')

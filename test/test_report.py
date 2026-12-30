@@ -18,7 +18,7 @@ import tarfile
 
 import pytest
 
-from process_sarif import inputs, report
+from process_sarif import findings, inputs, reader, report
 
 
 def sarif(tool, rule_ids):
@@ -91,7 +91,7 @@ def test_reads_tar_bz2_archive(tmp_path):
 
 def test_deltas_compare_with_previous_report(tmp_path):
     root = make_archive_dir(tmp_path, {('rcl', 'cobra.sarif'): sarif('Cobra', ['R0', 'R1'])})
-    previous = {'timestamp': '20261226T000000Z',
+    previous = {'version': report.REPORT_VERSION, 'timestamp': '20261226T000000Z',
                 'packages': {'rcl': {'Cobra': {'results': 5}}}}
 
     result = report.load_archive_dir(root)
@@ -101,8 +101,14 @@ def test_deltas_compare_with_previous_report(tmp_path):
     assert result['packages']['rcl']['Cobra']['delta'] == -3
 
     fresh = report.load_archive_dir(root)
-    report.add_deltas(fresh, {'packages': {'rcl': {}}})
+    report.add_deltas(fresh, {'version': report.REPORT_VERSION, 'packages': {'rcl': {}}})
     assert 'delta' not in fresh['packages']['rcl']['Cobra']
+
+    older = report.load_archive_dir(root)
+    report.add_deltas(older, {**previous, 'version': 2})
+    checks = {c['name']: c for c in report.summarize(older)['checks']}
+    assert checks['Previous archive'] == {'name': 'Previous archive', 'status': 'amber',
+                                          'detail': 'Not compared, because it is report version 2'}
 
 
 def test_html_marks_tools_that_did_not_run_and_escapes_names(tmp_path):
@@ -221,15 +227,15 @@ def test_refuses_archive_members_outside_the_extraction_dir(tmp_path):
 
 def test_status_separates_findings_config_errors_and_not_run():
     rules = {('cppcheck', 'misra-config')}
-    assert report.status('cppcheck', None, rules) == ('none', 'not run')
+    assert findings.status('cppcheck', None, rules) == ('none', 'not run')
     clean = {'results': 0, 'rules': {}}
-    assert report.status('cppcheck', clean, rules) == ('clean', 'no findings')
+    assert findings.status('cppcheck', clean, rules) == ('clean', 'no findings')
     config_only = {'results': 4, 'rules': {'misra-config': 4}}
-    assert report.status('cppcheck', config_only, rules) == ('config', '4 config errors')
+    assert findings.status('cppcheck', config_only, rules) == ('config', '4 config errors')
     mixed = {'results': 5, 'rules': {'misra-config': 4, 'nullPointer': 1}}
-    assert report.status('cppcheck', mixed, rules) == ('findings', '1 finding')
+    assert findings.status('cppcheck', mixed, rules) == ('findings', '1 finding')
     # misra-config is a setup error only for cppcheck.
-    assert report.status('other', config_only, rules) == ('findings', '4 findings')
+    assert findings.status('other', config_only, rules) == ('findings', '4 findings')
 
 
 def test_cobra_rules_are_named_by_message(tmp_path):
@@ -301,36 +307,6 @@ def test_summary_is_green_only_with_nothing_to_report(tmp_path):
     assert summary['status'] == 'amber'
     assert {c['name']: c['detail'] for c in summary['checks']}['Analyzer setup'] == \
         '2 config errors in 1 package'
-
-
-def test_summary_reports_the_change_since_the_previous_archive(tmp_path):
-    root = make_archive_dir(tmp_path, {('rcl', 'cppcheck.sarif'): sarif('cppcheck', ['a', 'b'])})
-    result = report.load_archive_dir(root)
-    previous = {'timestamp': 'x', 'packages': {'rcl': {'cppcheck': {'results': 1}}}}
-    report.add_deltas(result, previous)
-
-    checks = {c['name']: c for c in report.summarize(result)['checks']}
-
-    assert checks['Change since the previous archive'] == {
-        'name': 'Change since the previous archive', 'status': 'amber',
-        'detail': '1 more results where counts went up, +1 net across all tools'}
-
-
-def test_an_increase_is_not_hidden_by_a_decrease_elsewhere(tmp_path):
-    root = make_archive_dir(tmp_path, {
-        ('a', 'cppcheck.sarif'): sarif('cppcheck', ['x'] * 6),
-        ('b', 'cppcheck.sarif'): sarif('cppcheck', []),
-    })
-    result = report.load_archive_dir(root)
-    previous = {'timestamp': 'x', 'packages': {'a': {'cppcheck': {'results': 1}},
-                                               'b': {'cppcheck': {'results': 5}}}}
-    report.add_deltas(result, previous)
-
-    checks = {c['name']: c for c in report.summarize(result)['checks']}
-
-    assert checks['Change since the previous archive']['status'] == 'amber'
-    assert checks['Change since the previous archive']['detail'] == \
-        '5 more results where counts went up, +0 net across all tools'
 
 
 def test_an_archive_with_no_parsed_sarif_is_red(tmp_path):
@@ -426,13 +402,13 @@ def _tar(path, members):
 
 
 def test_archives_over_budget_or_with_links_are_rejected_before_extraction(tmp_path, monkeypatch):
-    monkeypatch.setattr(report, 'MAX_MEMBERS', 2)
+    monkeypatch.setattr(reader, 'MAX_MEMBERS', 2)
     files = []
     for name in ('a', 'b', 'c'):
         info = tarfile.TarInfo(name)
         info.size = 1
         files.append((info, b'x'))
-    with pytest.raises(ValueError, match='3 members, more than 2'):
+    with pytest.raises(ValueError, match='more than 2 members'):
         report.load_archive(_tar(tmp_path / 'many.tar.bz2', files))
 
     link = tarfile.TarInfo('build')
@@ -441,15 +417,15 @@ def test_archives_over_budget_or_with_links_are_rejected_before_extraction(tmp_p
     with pytest.raises(ValueError, match='not a regular file or directory'):
         report.load_archive(_tar(tmp_path / 'link.tar.bz2', [(link, None)]))
 
-    monkeypatch.setattr(report, 'MAX_UNPACKED_BYTES', 10)
+    monkeypatch.setattr(reader, 'MAX_UNPACKED_BYTES', 10)
     big = tarfile.TarInfo('timestamp')
     big.size = 11
-    with pytest.raises(ValueError, match='unpacks to 11 bytes'):
+    with pytest.raises(ValueError, match='unpacks to more than 10 bytes'):
         report.load_archive(_tar(tmp_path / 'big.tar.bz2', [(big, b'x' * 11)]))
 
 
 def test_oversized_sarif_in_a_directory_is_not_parsed(tmp_path, monkeypatch):
-    monkeypatch.setattr(report, 'MAX_SARIF_BYTES', 10)
+    monkeypatch.setattr(reader, 'MAX_SARIF_BYTES', 10)
     root = make_archive_dir(tmp_path, {('rcl', 'cobra.sarif'): sarif('Cobra', ['R0'])})
 
     result = report.load_archive_dir(root)
@@ -460,7 +436,7 @@ def test_oversized_sarif_in_a_directory_is_not_parsed(tmp_path, monkeypatch):
 def test_a_tool_that_stops_running_makes_the_summary_red(tmp_path):
     root = make_archive_dir(tmp_path, {('rcl', 'cppcheck.sarif'): sarif('cppcheck', [])})
     result = report.load_archive_dir(root)
-    report.add_deltas(result, {'timestamp': 'x', 'packages': {
+    report.add_deltas(result, {'version': report.REPORT_VERSION, 'timestamp': 'x', 'packages': {
         'rcl': {'cppcheck': {'results': 0}, 'Cobra': {'results': 100}},
         'gone': {'cpplint': {'results': 3}}}})
 
@@ -536,19 +512,110 @@ def test_changes_list_new_and_gone_results_against_the_previous_run(tmp_path):
     assert 'aria-controls="pkg-rcl">rcl</button> <small class="new">2 new</small></th>' in page
 
 
-def test_without_earlier_package_files_the_count_change_is_used(tmp_path):
-    root = make_archive_dir(tmp_path / 'archive', {
-        ('rcl', 'cppcheck.sarif'): sarif('cppcheck', ['a']),
-    })
-    previous = tmp_path / 'report.json'
-    previous.write_text(json.dumps({'timestamp': 'x', 'packages': {
-        'rcl': {'cppcheck': {'results': 0}}}}))
-    out = tmp_path / 'out'
+def _report_dir(tmp_path, name, packages, previous=None):
+    """Run the report on packages {name: [(tool, rule, path)]} and return its output dir."""
+    files = {}
+    for package, results in packages.items():
+        data = json.loads(sarif('cppcheck', [rule for _, rule, _ in results]))
+        for item, (_, _, path) in zip(data['runs'][0]['results'], results):
+            item['locations'][0]['physicalLocation']['artifactLocation']['uri'] = path
+        files[(package, 'cppcheck.sarif')] = json.dumps(data)
+    root = make_archive_dir(tmp_path / f'{name}-archive', files)
+    out = tmp_path / name
+    args = [str(root), '-o', str(out)]
+    if previous:
+        args += ['--previous', str(previous / 'report.json')]
+    report.main(args)
+    return out
 
-    report.main([str(root), '-o', str(out), '--previous', str(previous)])
+
+def test_a_package_that_was_clean_and_now_has_a_finding_is_new(tmp_path):
+    before = _report_dir(tmp_path, 'before', {'clean': [], 'other': []})
+    out = _report_dir(tmp_path, 'now', {'clean': [('cppcheck', 'nullPointer', 'a.c')],
+                                        'other': []}, before)
 
     written = json.loads((out / 'report.json').read_text())
-    names = [c['name'] for c in written['summary']['checks']]
-    assert 'Change since the previous archive' in names
-    assert 'New results since the previous archive' not in names
-    assert 'Since the previous archive' not in (out / 'index.html').read_text()
+    assert written['changes']['clean'] == {'added': 1, 'removed': 0}
+    check = {c['name']: c for c in written['summary']['checks']}[
+        'New results since the previous archive']
+    assert check['status'] == 'amber'
+    assert '<small class="new">1 new</small>' in (out / 'index.html').read_text()
+
+
+def test_a_package_whose_last_finding_went_still_shows_what_went(tmp_path):
+    before = _report_dir(tmp_path, 'before', {'fixed': [('cppcheck', 'leak', 'a.c')]})
+    out = _report_dir(tmp_path, 'now', {'fixed': []}, before)
+
+    data = json.loads((out / 'packages' / 'fixed.json').read_text())
+    assert [r['rule'] for r in data['removed']] == ['leak']
+    page = (out / 'index.html').read_text()
+    assert 'aria-controls="pkg-fixed"' in page
+    assert 'Since the previous archive: 0 new, 1 gone' in page
+
+
+def test_results_of_a_tool_that_stopped_running_are_not_counted_as_gone(tmp_path):
+    before = _report_dir(tmp_path, 'before', {'rcl': [('cppcheck', 'leak', 'a.c')]})
+    root = make_archive_dir(tmp_path / 'now-archive', {
+        ('rcl', 'cpplint.sarif'): sarif('cpplint', [])})
+    out = tmp_path / 'now'
+
+    report.main([str(root), '-o', str(out), '--previous', str(before / 'report.json')])
+
+    written = json.loads((out / 'report.json').read_text())
+    assert written['missing'] == [['rcl', 'cppcheck']]
+    assert written['changes']['rcl'] == {'added': 0, 'removed': 0}
+    assert written['summary']['status'] == 'red'
+
+
+def test_a_malformed_earlier_package_file_is_not_compared(tmp_path):
+    before = _report_dir(tmp_path, 'before', {'rcl': [('cppcheck', 'leak', 'a.c')]})
+    (before / 'packages' / 'rcl.json').write_text(
+        json.dumps({'results': {'cppcheck': {'leak': [{'path': ['a.c'], 'line': 1,
+                                                       'message': 'x', 'link': None}]}}}))
+
+    out = _report_dir(tmp_path, 'now', {'rcl': [('cppcheck', 'leak', 'a.c')]}, before)
+
+    written = json.loads((out / 'report.json').read_text())
+    assert written['not_compared'] == ['rcl']
+    check = {c['name']: c for c in written['summary']['checks']}[
+        'New results since the previous archive']
+    assert check['detail'].endswith('; 1 package not compared')
+
+
+def test_every_run_and_every_identical_result_is_kept(tmp_path):
+    data = json.loads(sarif('cppcheck', ['leak', 'leak']))
+    for item in data['runs'][0]['results']:
+        item['locations'][0]['physicalLocation']['region'] = {'startLine': 1}
+    data['runs'].append(json.loads(sarif('cpplint', ['whitespace/tab']))['runs'][0])
+    root = make_archive_dir(tmp_path, {('rcl', 'lint.sarif'): json.dumps(data)})
+
+    result = report.load_archive_dir(root)
+
+    assert result['packages']['rcl']['cppcheck']['rules'] == {'leak': 2}
+    assert result['packages']['rcl']['cpplint']['rules'] == {'whitespace/tab': 1}
+
+
+def test_result_budgets_apply_before_results_are_built(tmp_path, monkeypatch):
+    monkeypatch.setattr(reader, 'MAX_RESULTS_PER_FILE', 2)
+    monkeypatch.setattr(reader, '_read_result', None)  # building a result would fail
+    root = make_archive_dir(tmp_path / 'one', {
+        ('rcl', 'a.sarif'): sarif('cppcheck', ['x', 'y', 'z'])})
+    assert report.load_archive_dir(root)['unparsed_sarif'] == [
+        'build/rcl/test_results/rcl/a.sarif']
+
+    monkeypatch.undo()
+    monkeypatch.setattr(reader, 'MAX_RESULTS', 3)
+    root = make_archive_dir(tmp_path / 'many', {
+        ('rcl', 'a.sarif'): sarif('cppcheck', ['x', 'y']),
+        ('rcutils', 'a.sarif'): sarif('cppcheck', ['x', 'y'])})
+    with pytest.raises(ValueError, match='more than 3 results'):
+        report.load_archive_dir(root)
+
+
+def test_writing_again_removes_package_files_from_before(tmp_path):
+    out = _report_dir(tmp_path, 'out', {'old': []})
+    root = make_archive_dir(tmp_path / 'new-archive', {('new', 'a.sarif'): sarif('cppcheck', [])})
+
+    report.main([str(root), '-o', str(out)])
+
+    assert sorted(p.name for p in (out / 'packages').iterdir()) == ['new.json']

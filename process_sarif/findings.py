@@ -27,11 +27,38 @@ ISSUE_EXAMPLES = 5
 PACKAGE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
 
 
+def config_rules(report: dict) -> set:
+    """Return the (tool, rule) pairs that report a problem with the analyzer's own setup."""
+    return {(rule['tool'], rule['rule']) for rule in report['config']['config_rules']}
+
+
+def config_errors(tool: str, counts: dict, rules: set) -> int:
+    """Return how many of a tool's results in one package are about its own setup."""
+    return sum(n for rule, n in counts['rules'].items() if (tool, rule) in rules)
+
+
+def status(tool: str, counts, rules: set) -> tuple:
+    """Return (css class, short label) for one tool's results in one package."""
+    if counts is None:
+        return 'none', 'not run'
+    config = config_errors(tool, counts, rules)
+    findings = counts['results'] - config
+    if findings:
+        return 'findings', count_noun(findings, 'finding')
+    if config:
+        return 'config', count_noun(config, 'config error')
+    return 'clean', 'no findings'
+
+
+def count_noun(n: int, noun: str) -> str:
+    return f'{n} {noun}' + ('s' if n != 1 else '')
+
+
 def parse_repos(text: Optional[str]) -> dict:
     """Return {workspace directory: {'url', 'version'}} from a `vcs export --exact` file."""
     repos = {}
-    for name, body in re.findall(r'^  (\S+):\n((?:    .*\n?)+)', text or '', re.M):
-        fields = dict(re.findall(r'^    (\w+): (\S+)', body, re.M))
+    for name, body in re.findall(r'^ {2}(\S+):\n((?: {4}.*\n?)+)', text or '', re.M):
+        fields = dict(re.findall(r'^ {4}(\w+): (\S+)', body, re.M))
         if 'url' in fields and 'version' in fields:
             repos[name] = {'url': fields['url'], 'version': fields['version']}
     return repos
@@ -39,7 +66,7 @@ def parse_repos(text: Optional[str]) -> dict:
 
 def github_base(url: str) -> Optional[str]:
     """Return https://github.com/<owner>/<repo> for a GitHub clone URL, else None."""
-    match = re.fullmatch(r'https://github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?/?', url)
+    match = re.fullmatch(r'https://github\.com/([\w.-]+)/([\w.-]+?)(?:\.git)?/?$', url)
     return f'https://github.com/{match[1]}/{match[2]}' if match else None
 
 
@@ -163,15 +190,15 @@ def issue_body(package: str, tool: str, rule: str, n: int, doc: Optional[dict],
     return '\n'.join(lines)
 
 
-def package_details(report: dict, tracked: dict, tools: list, label, is_config) -> dict:
-    """Return {package: HTML} for each package with results.
+def package_details(report: dict, tracked: dict, tools: list) -> dict:
+    """Return {package: HTML} for each package with results, or with changes to show.
 
     Each tool with results gets a collapsed group of the rules it reported, in the order of tools.
-    label(tool, counts) gives the group's (css class, summary text), and is_config(tool, rule)
-    says whether a rule is about the analyzer's own setup.
     """
     esc = html.escape
+    rules = config_rules(report)
     docs = {(d['tool'], d['rule']): d for d in report['rule_docs']}
+    changes = report.get('changes') or {}
     sections = {}
     for package, entry in sorted(report['packages'].items()):
         groups = []
@@ -180,12 +207,13 @@ def package_details(report: dict, tracked: dict, tools: list, label, is_config) 
             if not counts or not counts['results']:
                 continue
             blocks = [_rule_block(package, tool, rule, n, counts, docs, tracked, report,
-                                  is_config(tool, rule))
+                                  (tool, rule) in rules)
                       for rule, n in counts['rules'].items()]
-            css, text = label(tool, counts)
+            css, text = status(tool, counts, rules)
             groups.append(f'<details class="tool"><summary><span class="{css}">{esc(tool)}: '
                           f'{esc(text)}</span></summary>\n{"".join(blocks)}</details>\n')
-        if not groups:
+        changed = changes.get(package, {})
+        if not groups and not changed.get('added') and not changed.get('removed'):
             continue
         issues, own = issues_url(package, report)
         if own:
@@ -212,59 +240,70 @@ def _changes(package: str, report: dict) -> str:
         return ''
     counts = changes.get(package)
     if counts is None:
-        return '<p>No earlier results for this package to compare with.</p>\n'
+        return '<p>This package was not in the previous archive.</p>\n'
     if not counts['added'] and not counts['removed']:
         return '<p>No results added or removed since the previous archive.</p>\n'
     lists = ''.join(
         f'<h4>{title}</h4><ul class="changes" data-kind="{kind}">'
-        f'<li>{_count(counts[kind], "result")}, loaded when the package is opened.</li></ul>'
+        f'<li>{count_noun(counts[kind], "result")}, loaded when the package is opened.</li></ul>'
         for kind, title in (('added', 'New'), ('removed', 'Gone')) if counts[kind])
     return (f'<details class="changes"><summary><span class="new">Since the previous archive: '
             f'{counts["added"]} new, {counts["removed"]} gone</span></summary>\n'
             f'{lists}</details>\n')
 
 
-def _rule_block(package, tool, rule, n, counts, docs, tracked, report, config):
+def _description(doc, info) -> str:
+    """Return what a rule means, from its rule docs entry or the tool's own documentation."""
     esc = html.escape
-    doc = docs.get((tool, rule))
-    info = report['tool_info'].get(tool)
     if doc:
         text = esc(doc['text'])
         if doc.get('url'):
             text += f' (<a href="{esc(doc["url"])}">documentation</a>)'
-    elif info:
-        text = f'Tool documentation: <a href="{esc(info)}">{esc(info)}</a>.'
-    else:
-        text = ''
+        return text
+    if info:
+        return f'Tool documentation: <a href="{esc(info)}">{esc(info)}</a>.'
+    return ''
+
+
+def _rule_block(package, tool, rule, n, counts, docs, tracked, report, config):
+    esc = html.escape
+    doc = docs.get((tool, rule))
+    text = _description(doc, report['tool_info'].get(tool))
     # Filled in from the package's result file when the package is opened.
     results = (f'<ul class="results" data-tool="{esc(tool)}" data-rule="{esc(rule)}">'
-               f'<li>{_count(n, "result")}, loaded when the package is opened.</li></ul>')
-    # A config error is a problem with the analysis setup, not with the package.
-    issues = report['config']['fallback_issues'] if config else issues_url(package, report)[0]
-    search = f'{issues}?q={urllib.parse.quote(f"is:issue {rule}")}'
+               f'<li>{count_noun(n, "result")}, loaded when the package is opened.</li></ul>')
     issue = tracked.get((package, tool, rule))
+    action = _action(package, tool, rule, n, counts, doc, issue, report, config)
     if issue:
-        action = f'Tracked in <a href="{esc(issue["url"])}">{esc(issue["title"])}</a>.'
+        css = 'tracked'
+    elif config:
+        css = 'config'
     else:
-        title = f'{tool} reports {rule} in {package}' + (' (analysis setup)' if config else '')
-        examples = counts['items'][rule][:ISSUE_EXAMPLES]
-        body = issue_body(package, tool, rule, n, doc, examples, report)
-        new = f'{issues}/new?' + urllib.parse.urlencode({'title': title, 'body': body})
-        entry = '\n'.join([
-            '[[finding]]', f'package = {json.dumps(package)}', f'tool = {json.dumps(tool)}',
-            f'rule = {json.dumps(rule)}', f'title = {json.dumps(title)}',
-            'url = "<the issue URL>"'])
-        note = ('This is about the analysis setup, so the links below go to the project that '
-                'runs the analysis. ' if config else '')
-        action = (f'Not tracked. {note}<a href="{esc(search)}">Search existing issues</a> or '
-                  f'<a href="{esc(new)}">file an issue</a> with these details filled in.'
-                  f'<details><summary>Known issues entry</summary><pre>{esc(entry)}</pre>'
-                  '</details>')
-    css = 'tracked' if issue else 'config' if config else 'findings'
+        css = 'findings'
     return (f'<div class="rule"><h4><span class="{css}">{esc(tool)} {esc(rule)}</span>: {n}</h4>\n'
             + (f'<p>{text}</p>\n' if text else '')
             + f'{results}\n<p>{action}</p></div>\n')
 
 
-def _count(n: int, noun: str) -> str:
-    return f'{n} {noun}' + ('s' if n != 1 else '')
+def _action(package, tool, rule, n, counts, doc, issue, report, config) -> str:
+    """Return the link to a rule's tracking issue, or the links to find or file one."""
+    esc = html.escape
+    if issue:
+        return f'Tracked in <a href="{esc(issue["url"])}">{esc(issue["title"])}</a>.'
+    # A config error is a problem with the analysis setup, not with the package.
+    issues = report['config']['fallback_issues'] if config else issues_url(package, report)[0]
+    search = f'{issues}?q={urllib.parse.quote(f"is:issue {rule}")}'
+    title = f'{tool} reports {rule} in {package}' + (' (analysis setup)' if config else '')
+    examples = counts['items'][rule][:ISSUE_EXAMPLES]
+    body = issue_body(package, tool, rule, n, doc, examples, report)
+    new = f'{issues}/new?' + urllib.parse.urlencode({'title': title, 'body': body})
+    entry = '\n'.join([
+        '[[finding]]', f'package = {json.dumps(package)}', f'tool = {json.dumps(tool)}',
+        f'rule = {json.dumps(rule)}', f'title = {json.dumps(title)}',
+        'url = "<the issue URL>"'])
+    note = ('This is about the analysis setup, so the links below go to the project that '
+            'runs the analysis. ' if config else '')
+    return (f'Not tracked. {note}<a href="{esc(search)}">Search existing issues</a> or '
+            f'<a href="{esc(new)}">file an issue</a> with these details filled in.'
+            f'<details><summary>Known issues entry</summary><pre>{esc(entry)}</pre>'
+            '</details>')

@@ -53,11 +53,11 @@ def archive(root, files):
     return report.load_archive_dir(root)
 
 
-def details(result, tracked=None, config_rules=frozenset(), tools=None):
+def details(result, tracked=None, config_rules=(), tools=None):
+    result['config'] = {**result['config'], 'config_rules': [
+        {'tool': tool, 'rule': rule} for tool, rule in config_rules]}
     return ''.join(findings.package_details(
-        result, tracked or {}, tools or result['tools'],
-        lambda tool, counts: report.status(tool, counts, config_rules),
-        lambda tool, rule: (tool, rule) in config_rules).values())
+        result, tracked or {}, tools or result['tools']).values())
 
 
 def test_parse_repos_reads_vcs_export():

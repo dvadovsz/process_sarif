@@ -15,13 +15,13 @@ All of the following tools are run with `ros2 run process_sarif <tool_name>` aft
 - visualize
     - This tool generates visualizations. Currently, it creates a `spaceros_ws/level_count.png` histogram that displays how many Results are present at each warning level (Error, Warning, Unknown).
 - report
-    - This tool summarizes a build results archive from `make_build_archive`, as a `.tar.bz2` or an extracted directory. Run it as `ros2 run process_sarif report <archive> -o <output dir>`. It writes `index.html`, `report.json` with the counts and an overall red, amber, or green status, and `packages/<package>.json` with every result. It reads the raw SARIF under `build/` in the archive. Options:
-        - `--previous <report.json>` compares with an earlier report. A tool that stopped producing SARIF for a package turns the status red. When the earlier report's `packages/` files are beside it, each package also lists the results added and removed since then, matched by tool, rule, file, and message.
+    - This tool summarizes a build results archive from `make_build_archive`, as a `.tar.bz2` or an extracted directory. Run it as `ros2 run process_sarif report <archive> -o <output dir>`. It writes `index.html`, `report.json` with the counts and an overall red, amber, or green status, and one `packages/<package>.json` per package analyzed with every result, empty when the package has none. It reads every run and every result in the raw SARIF under `build/` in the archive. Options:
+        - `--previous <report.json>` compares with an earlier report of the same report version. A tool that stopped producing SARIF for a package turns the status red. When the earlier report's `packages/` files are beside it, each package also lists the results added and removed since then, matched by tool, rule, file, and message.
         - `--known-issues <file.toml>` lists `[[finding]]` entries that already have an issue and `[[gap]]` entries for known limits of the analysis.
         - `--rule-docs <file.toml>` lists `[[rule]]` entries that say what each rule means.
-        - `--config <file.toml>` sets the title, the workspace path, the fallback issue tracker, the tool order, and the rules that report analyzer setup errors.
+        - `--config <file.toml>` sets the title, the workspace source path, the fallback issue tracker, the tool order, and the rules that report analyzer setup errors.
         - `--report-url`, `--known-issues-url`, and `--rerun-url` add links to the page.
-    - It refuses an archive with links or devices, more than 20,000 members, or more than 256 MiB unpacked. A SARIF file it cannot read is listed on the page and turns the status red. It needs Python 3.11 or newer.
+    - It refuses an archive with links or devices, or one over the budgets at the top of `process_sarif/reader.py`. A SARIF file it cannot read is listed on the page and turns the status red. It needs Python 3.12.
 
 ## 2. Files
 These are files that aren't run directly, but can be imported by your own scripts to use SARIF processing tools present in this package.
@@ -31,12 +31,8 @@ These are files that aren't run directly, but can be imported by your own script
     - This file contains helper functions for manipulating objects defined in sarif.py. The most common one used is `get_sarif_in_build`, which will return a SarifFile for every `build/**/*.sarif`.
 
 ## 3. Desired features (not yet implemented)
-- There should be functions provided to aggregate Results by:
-    - ROS package, to determine which packages need the most work.
-    - Static analysis tool, to determine whether some tools are too "loud" or aren't providing the results we want.
-    - Source file (including location within the file), to be able to compare results pointing at the same file/line.
-    - `colcon test` run, to compare results across runs of tests.
-- There should be visualizations of these different aggregations.
+- `report` aggregates results by ROS package and by static analysis tool, and compares them with an earlier run. Still to do:
+    - Aggregate by source file (including location within the file), to be able to compare results pointing at the same file/line.
 - All testing tools should output valid SARIF.
     - Many Cobra files cannot be loaded due to invalid JSON, or non-conformance to the SARIF spec.
 

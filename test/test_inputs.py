@@ -35,7 +35,11 @@ def test_config_overrides_defaults(tmp_path):
     ('titel = "x"\n', 'unknown key titel'),
     ('tool_order = "Cobra"\n', 'tool_order must be a list'),
     ('fallback_issues = "http://example.com"\n', 'not an https:// link'),
-    ('config_rules = [{tool = "cppcheck"}]\n', 'exactly tool and rule'),
+    ('config_rules = [{tool = "cppcheck"}]\n', 'exactly a tool and a rule name'),
+    ('config_rules = [{tool = 7, rule = "x"}]\n', 'exactly a tool and a rule name'),
+    ('config_rules = [{tool = "a", rule = "x"}, {tool = "a", rule = "x"}]\n', 'a rule twice'),
+    ('tool_order = ["Cobra", "Cobra"]\n', 'distinct tool names'),
+    ('workspace_src = "/spaceros_ws/src"\n', 'must end with /'),
 ])
 def test_config_rejects_mistakes(tmp_path, text, error):
     with pytest.raises(ValueError, match=error):
