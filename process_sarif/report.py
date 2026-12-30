@@ -80,13 +80,22 @@ def load_archive_dir(root: pathlib.Path, config: dict = inputs.DEFAULT_CONFIG) -
             raise ValueError(f'the archive has more than {reader.MAX_RESULTS} results')
         for tool, info, results in runs:
             _add_run(report, entry, tool, info, results)
-    for entry in report['packages'].values():
-        for counts in entry.values():
-            counts['levels'] = dict(counts['levels'])
-            counts['rules'] = dict(counts['rules'].most_common())
+    _finish_counts(report, details.Categories(config))
     report['tools'] = sorted({tool for entry in report['packages'].values() for tool in entry})
     details.add_links(report)
     return report
+
+
+def _finish_counts(report: dict, categories) -> None:
+    """Order each tool's rules by count, and count its results by category."""
+    for entry in report['packages'].values():
+        for tool, counts in entry.items():
+            counts['levels'] = dict(counts['levels'])
+            counts['rules'] = dict(counts['rules'].most_common())
+            by_category = Counter()
+            for rule, n in counts['rules'].items():
+                by_category[categories.of(tool, rule)] += n
+            counts['categories'] = dict(by_category)
 
 
 def _add_run(report: dict, entry: dict, tool: str, info, results: list) -> None:
@@ -210,14 +219,16 @@ def add_known_issues(report: dict, known: dict) -> None:
 
 def totals(report: dict) -> dict:
     """Return the report's headline numbers, also used for trends across reports."""
-    rules = details.config_rules(report)
-    config = sum(details.config_errors(tool, counts, rules)
-                 for entry in report['packages'].values() for tool, counts in entry.items())
-    results = sum(counts['results'] for entry in report['packages'].values()
-                  for counts in entry.values())
-    numbers = {'findings': results - config, 'config_errors': config,
+    categories = details.Categories(report['config'])
+    by_category = Counter()
+    for entry in report['packages'].values():
+        for counts in entry.values():
+            by_category.update(counts['categories'])
+    config = sum(n for category, n in by_category.items() if category in categories.setup)
+    numbers = {'findings': sum(by_category.values()) - config, 'config_errors': config,
                'packages_analyzed': sum(1 for entry in report['packages'].values() if entry),
-               'tools': len(report['tools'])}
+               'tools': len(report['tools']),
+               'categories': {c['id']: by_category[c['id']] for c in categories.all}}
     if 'changes' in report:
         numbers['new'] = sum(c['added'] for c in report['changes'].values())
         numbers['gone'] = sum(c['removed'] for c in report['changes'].values())
@@ -225,9 +236,9 @@ def totals(report: dict) -> dict:
 
 
 def _packages_with(report: dict, test) -> int:
-    rules = details.config_rules(report)
+    categories = details.Categories(report['config'])
     return sum(1 for entry in report['packages'].values()
-               if any(test(tool, counts, rules) for tool, counts in entry.items()))
+               if any(test(tool, counts, categories) for tool, counts in entry.items()))
 
 
 def _check(name: str, status: str, detail: str) -> dict:
@@ -242,9 +253,9 @@ def summarize(report: dict) -> dict:
     unchecked = sum(1 for issue in known['findings'] if issue['present'] is None)
     unparsed = len(report['unparsed_sarif'])
     finding_packages = _packages_with(
-        report, lambda tool, counts, rules: details.status(tool, counts, rules)[0] == 'findings')
+        report, lambda tool, counts, cats: details.status(tool, counts, cats)[0] == 'findings')
     config_packages = _packages_with(
-        report, lambda tool, counts, rules: details.config_errors(tool, counts, rules) > 0)
+        report, lambda tool, counts, cats: details.config_errors(counts, cats) > 0)
     noun = details.count_noun
     checks = [
         _check('Analyzers run', 'green' if numbers['packages_analyzed'] else 'red',
@@ -306,13 +317,13 @@ def ordered_tools(report: dict) -> list:
 
 def tool_totals(report: dict) -> dict:
     """Return, per tool, the packages it produced SARIF for and its total result count."""
-    rules = details.config_rules(report)
+    categories = details.Categories(report['config'])
     numbers = {tool: {'packages': 0, 'results': 0, 'status': Counter()}
                for tool in report['tools']}
     for entry in report['packages'].values():
         for tool in report['tools']:
             counts = entry.get(tool)
-            numbers[tool]['status'][details.status(tool, counts, rules)[0]] += 1
+            numbers[tool]['status'][details.status(tool, counts, categories)[0]] += 1
             if counts is not None:
                 numbers[tool]['packages'] += 1
                 numbers[tool]['results'] += counts['results']

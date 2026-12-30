@@ -61,7 +61,7 @@ def test_counts_results_per_package_and_tool(tmp_path):
     assert cobra['rules'] == {'R0': 2, 'R1': 1}
     assert cobra['levels'] == {'warning': 3}
     assert result['packages']['rclcpp'] == {
-        'cppcheck': {'results': 0, 'levels': {}, 'rules': {}, 'items': {}}}
+        'cppcheck': {'results': 0, 'levels': {}, 'rules': {}, 'items': {}, 'categories': {}}}
     assert report.tool_totals(result) == {
         'Cobra': {'packages': 1, 'results': 3, 'status': {'findings': 1, 'none': 1}},
         'cppcheck': {'packages': 2, 'results': 1, 'status': {'findings': 1, 'clean': 1}},
@@ -120,7 +120,8 @@ def test_html_marks_tools_that_did_not_run_and_escapes_names(tmp_path):
     page = report.render_html(report.load_archive_dir(root))
 
     assert ('<tr><th>rcutils</th><td class="none">not run</td>'
-            '<td class="clean" title="">no findings</td></tr>') in page
+            '<td class="clean" title="" data-counts="{}" data-tracked="0">'
+            '<span class="label">no findings</span>') in page
     assert page.count('<script>') == 1  # only the page's own toggle script
     assert '&lt;script&gt;' in page
 
@@ -226,16 +227,18 @@ def test_refuses_archive_members_outside_the_extraction_dir(tmp_path):
 
 
 def test_status_separates_findings_config_errors_and_not_run():
-    rules = {('cppcheck', 'misra-config')}
-    assert findings.status('cppcheck', None, rules) == ('none', 'not run')
-    clean = {'results': 0, 'rules': {}}
-    assert findings.status('cppcheck', clean, rules) == ('clean', 'no findings')
-    config_only = {'results': 4, 'rules': {'misra-config': 4}}
-    assert findings.status('cppcheck', config_only, rules) == ('config', '4 config errors')
-    mixed = {'results': 5, 'rules': {'misra-config': 4, 'nullPointer': 1}}
-    assert findings.status('cppcheck', mixed, rules) == ('findings', '1 finding')
+    cats = findings.Categories(inputs.DEFAULT_CONFIG)
+    assert findings.status('cppcheck', None, cats) == ('none', 'not run')
+    clean = {'categories': {}}
+    assert findings.status('cppcheck', clean, cats) == ('clean', 'no findings')
+    config_only = {'categories': {'setup': 4}}
+    assert findings.status('cppcheck', config_only, cats) == ('config', '4 config errors')
+    mixed = {'categories': {'setup': 4, 'findings': 1}}
+    assert findings.status('cppcheck', mixed, cats) == ('findings', '1 finding')
+    assert findings.status('cppcheck', mixed, cats, {'findings'}) == ('config', '4 config errors')
     # misra-config is a setup error only for cppcheck.
-    assert findings.status('other', config_only, rules) == ('findings', '4 findings')
+    assert cats.of('cppcheck', 'misra-config') == 'setup'
+    assert cats.of('other', 'misra-config') == 'findings'
 
 
 def test_cobra_rules_are_named_by_message(tmp_path):
@@ -289,8 +292,9 @@ def test_known_issues_mark_tracked_findings_and_make_the_summary_red(tmp_path):
     checks = {c['name']: c for c in summary['checks']}
     assert checks['Tracked defects'] == {'name': 'Tracked defects', 'status': 'red',
                                          'detail': '1 of 2 tracked findings still present'}
-    cell = ('<td class="tracked" title="danglingLifetime: 1, missingReturn: 1">'
-            '2 findings, 1 tracked')
+    cell = ('<td class="tracked" title="danglingLifetime: 1, missingReturn: 1" '
+            'data-counts="{&quot;findings&quot;: 2}" data-tracked="1">'
+            '<span class="label">2 findings, 1 tracked</span>')
     assert cell in page
     assert ('<a target="_blank" rel="noopener noreferrer" '
             'href="https://github.com/space-ros/stacks/issues/104">IKOS is excluded') in page
@@ -302,7 +306,8 @@ def test_summary_is_green_only_with_nothing_to_report(tmp_path):
 
     assert report.summarize(result)['status'] == 'green'
 
-    result['packages']['rcl']['cppcheck'] = {'results': 2, 'rules': {'misra-config': 2}}
+    result['packages']['rcl']['cppcheck'] = {
+        'results': 2, 'rules': {'misra-config': 2}, 'categories': {'setup': 2}}
     summary = report.summarize(result)
     assert summary['status'] == 'amber'
     assert {c['name']: c['detail'] for c in summary['checks']}['Analyzer setup'] == \
@@ -463,7 +468,7 @@ def test_write_report_puts_every_result_in_package_files(tmp_path):
     assert 'items' not in summary['packages']['rcl']['cppcheck']
     assert summary['summary']['status'] == 'amber'
     page = (out / 'index.html').read_text()
-    assert '<body data-results="packages/">' in page
+    assert '<body data-results="packages/" class="">' in page
     assert '<ul class="results" data-tool="cppcheck" data-rule="nullPointer">' in page
 
 
@@ -505,7 +510,7 @@ def test_changes_list_new_and_gone_results_against_the_previous_run(tmp_path):
                      'detail': '2 new and 2 gone, new results in 1 package'}
     assert written['summary']['totals'] == {
         'findings': 3, 'config_errors': 0, 'packages_analyzed': 1, 'tools': 1, 'new': 2,
-        'gone': 2}
+        'gone': 2, 'categories': {'findings': 3, 'setup': 0}}
     page = (out / 'index.html').read_text()
     assert 'Since the previous archive: 2 new, 2 gone' in page
     assert '<ul class="changes" data-kind="added">' in page
@@ -619,3 +624,42 @@ def test_writing_again_removes_package_files_from_before(tmp_path):
     report.main([str(root), '-o', str(out)])
 
     assert sorted(p.name for p in (out / 'packages').iterdir()) == ['new.json']
+
+
+CATEGORIES = """
+categories = [
+  { id = "defect", label = "Likely defect" },
+  { id = "formatting", label = "Formatting", hidden = true },
+  { id = "setup", label = "Analyzer setup", setup = true },
+  { id = "other", label = "Other" },
+]
+category_rules = [
+  { tool = "cppcheck", rule = "nullPointer", category = "defect" },
+  { tool = "cpplint", rule = "whitespace/*", category = "formatting" },
+  { tool = "cppcheck", rule = "misra-config", category = "setup" },
+]
+default_category = "other"
+"""
+
+
+def test_results_are_counted_by_category_and_hidden_ones_left_out_of_cells(tmp_path):
+    config_path = tmp_path / 'config.toml'
+    config_path.write_text(CATEGORIES)
+    config = inputs.load_config(str(config_path))
+    root = make_archive_dir(tmp_path / 'archive', {
+        ('rcl', 'cppcheck.sarif'): sarif('cppcheck', ['nullPointer', 'misra-config']),
+        ('rcl', 'cpplint.sarif'): sarif('cpplint', ['whitespace/tab', 'whitespace/comma',
+                                                    'build/include']),
+    })
+    result = report.load_archive_dir(root, config)
+
+    assert result['packages']['rcl']['cpplint']['categories'] == {'formatting': 2, 'other': 1}
+    assert report.totals(result)['categories'] == {
+        'defect': 1, 'formatting': 2, 'setup': 1, 'other': 1}
+    page = report.render_html(result)
+    assert '<body data-results="packages/" class="hide-formatting">' in page
+    assert ('<span class="label">1 finding</span><small class="hidden-note"> (2 hidden)'
+            '</small>') in page
+    assert ('<input type="checkbox" class="category" data-category="formatting" '
+            'aria-label="Show Formatting">') in page
+    assert '<div class="rule" data-category="formatting">' in page

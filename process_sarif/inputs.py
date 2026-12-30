@@ -14,6 +14,7 @@
 
 """The report's TOML inputs: its configuration, known issues, and rule documentation."""
 
+import re
 import tomllib
 
 # Defaults for a Space ROS build results archive. A --config file overrides any of them.
@@ -25,9 +26,19 @@ DEFAULT_CONFIG = {
     'fallback_issues': 'https://github.com/space-ros/space-ros/issues',
     # Column order. Tools not listed follow, alphabetically.
     'tool_order': [],
-    # Rules that report a problem with the analyzer's own setup rather than with the code.
+    # Categories of results, most important first. A category with hidden = true starts hidden on
+    # the page, and one with setup = true holds problems with the analyzer's own setup rather than
+    # with the code.
+    'categories': [
+        {'id': 'findings', 'label': 'Findings'},
+        {'id': 'setup', 'label': 'Analyzer setup', 'setup': True},
+    ],
+    # The category of a result: the first entry whose tool and rule match. A rule ending in *
+    # matches any rule that starts with what comes before it. Results that match none are in
+    # default_category.
     # cppcheck's misra-config means the MISRA add-on could not resolve an identifier.
-    'config_rules': [{'tool': 'cppcheck', 'rule': 'misra-config'}],
+    'category_rules': [{'tool': 'cppcheck', 'rule': 'misra-config', 'category': 'setup'}],
+    'default_category': 'findings',
 }
 
 # For each table: the keys it must have, the keys it may have, and the keys that identify it.
@@ -56,13 +67,30 @@ def load_config(path: str) -> dict:
     tools = config['tool_order']
     if not all(_name(tool) for tool in tools) or len(set(tools)) != len(tools):
         raise ValueError(f'{path}: tool_order must list distinct tool names')
-    rules = config['config_rules']
-    if not all(isinstance(rule, dict) and set(rule) == {'tool', 'rule'}
-               and _name(rule['tool']) and _name(rule['rule']) for rule in rules):
-        raise ValueError(f'{path}: each config_rules entry needs exactly a tool and a rule name')
-    if len({(rule['tool'], rule['rule']) for rule in rules}) != len(rules):
-        raise ValueError(f'{path}: config_rules lists a rule twice')
+    _check_categories(path, config)
     return config
+
+
+def _check_categories(path: str, config: dict) -> None:
+    categories = config['categories']
+    for category in categories:
+        if not (isinstance(category, dict) and {'id', 'label'} <= set(category)
+                <= {'id', 'label', 'hidden', 'setup'} and _name(category['id'])
+                and re.fullmatch(r'[a-z0-9_-]+', category['id']) and _name(category['label'])
+                and all(isinstance(category.get(flag, False), bool)
+                        for flag in ('hidden', 'setup'))):
+            raise ValueError(f'{path}: each category needs an id of lowercase letters, digits, '
+                             '- and _, and a label, and may set hidden and setup to true or false')
+    ids = [category['id'] for category in categories]
+    if len(set(ids)) != len(ids):
+        raise ValueError(f'{path}: categories lists an id twice')
+    if config['default_category'] not in ids:
+        raise ValueError(f'{path}: default_category is not one of the categories')
+    for rule in config['category_rules']:
+        if not (isinstance(rule, dict) and set(rule) == {'tool', 'rule', 'category'}
+                and _name(rule['tool']) and _name(rule['rule']) and rule['category'] in ids):
+            raise ValueError(f'{path}: each category_rules entry needs a tool, a rule, and one of '
+                             'the categories')
 
 
 def _name(value) -> bool:

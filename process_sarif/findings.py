@@ -27,22 +27,47 @@ ISSUE_EXAMPLES = 5
 PACKAGE_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]*')
 
 
-def config_rules(report: dict) -> set:
-    """Return the (tool, rule) pairs that report a problem with the analyzer's own setup."""
-    return {(rule['tool'], rule['rule']) for rule in report['config']['config_rules']}
+class Categories:
+    """The configured categories of results, and which category each tool's rule is in."""
+
+    def __init__(self, config: dict):
+        self.all = config['categories']
+        self.setup = {c['id'] for c in self.all if c.get('setup')}
+        self.hidden = {c['id'] for c in self.all if c.get('hidden')}
+        self._rules = config['category_rules']
+        self._default = config['default_category']
+        self._known = {}
+
+    def of(self, tool: str, rule: str) -> str:
+        """Return the category of a tool's rule: the first category_rules entry that matches."""
+        if (tool, rule) not in self._known:
+            self._known[(tool, rule)] = next(
+                (entry['category'] for entry in self._rules
+                 if entry['tool'] == tool and _matches(entry['rule'], rule)), self._default)
+        return self._known[(tool, rule)]
 
 
-def config_errors(tool: str, counts: dict, rules: set) -> int:
+def _matches(pattern: str, rule: str) -> bool:
+    if pattern.endswith('*'):
+        return rule.startswith(pattern[:-1])
+    return rule == pattern
+
+
+def config_errors(counts: dict, categories: Categories) -> int:
     """Return how many of a tool's results in one package are about its own setup."""
-    return sum(n for rule, n in counts['rules'].items() if (tool, rule) in rules)
+    return sum(n for category, n in counts['categories'].items() if category in categories.setup)
 
 
-def status(tool: str, counts, rules: set) -> tuple:
-    """Return (css class, short label) for one tool's results in one package."""
+def status(tool: str, counts, categories: Categories, hidden=frozenset()) -> tuple:
+    """Return (css class, short label) for one tool's results in one package.
+
+    Results in hidden categories are left out of the label.
+    """
     if counts is None:
         return 'none', 'not run'
-    config = config_errors(tool, counts, rules)
-    findings = counts['results'] - config
+    shown = {c: n for c, n in counts['categories'].items() if c not in hidden}
+    config = sum(n for c, n in shown.items() if c in categories.setup)
+    findings = sum(shown.values()) - config
     if findings:
         return 'findings', count_noun(findings, 'finding')
     if config:
@@ -196,7 +221,7 @@ def package_details(report: dict, tracked: dict, tools: list) -> dict:
     Each tool with results gets a collapsed group of the rules it reported, in the order of tools.
     """
     esc = html.escape
-    rules = config_rules(report)
+    categories = Categories(report['config'])
     docs = {(d['tool'], d['rule']): d for d in report['rule_docs']}
     changes = report.get('changes') or {}
     sections = {}
@@ -207,11 +232,14 @@ def package_details(report: dict, tracked: dict, tools: list) -> dict:
             if not counts or not counts['results']:
                 continue
             blocks = [_rule_block(package, tool, rule, n, counts, docs, tracked, report,
-                                  (tool, rule) in rules)
+                                  categories.of(tool, rule), categories)
                       for rule, n in counts['rules'].items()]
-            css, text = status(tool, counts, rules)
-            groups.append(f'<details class="tool"><summary><span class="{css}">{esc(tool)}: '
-                          f'{esc(text)}</span></summary>\n{"".join(blocks)}</details>\n')
+            css, text = status(tool, counts, categories, categories.hidden)
+            data = esc(json.dumps(counts['categories'], sort_keys=True))
+            groups.append(f'<details class="tool"><summary><span class="{css} group" '
+                          f'data-tool="{esc(tool)}" data-counts="{data}">{esc(tool)}: '
+                          f'<span class="label">{esc(text)}</span></span></summary>\n'
+                          f'{"".join(blocks)}</details>\n')
         changed = changes.get(package, {})
         if not groups and not changed.get('added') and not changed.get('removed'):
             continue
@@ -265,8 +293,9 @@ def _description(doc, info) -> str:
     return ''
 
 
-def _rule_block(package, tool, rule, n, counts, docs, tracked, report, config):
+def _rule_block(package, tool, rule, n, counts, docs, tracked, report, category, categories):
     esc = html.escape
+    config = category in categories.setup
     doc = docs.get((tool, rule))
     text = _description(doc, report['tool_info'].get(tool))
     # Filled in from the package's result file when the package is opened.
@@ -280,7 +309,9 @@ def _rule_block(package, tool, rule, n, counts, docs, tracked, report, config):
         css = 'config'
     else:
         css = 'findings'
-    return (f'<div class="rule"><h4><span class="{css}">{esc(tool)} {esc(rule)}</span>: {n}</h4>\n'
+    label = next(c['label'] for c in categories.all if c['id'] == category)
+    return (f'<div class="rule" data-category="{esc(category)}"><h4><span class="{css}">'
+            f'{esc(tool)} {esc(rule)}</span>: {n} <small>{esc(label)}</small></h4>\n'
             + (f'<p>{text}</p>\n' if text else '')
             + f'{results}\n<p>{action}</p></div>\n')
 

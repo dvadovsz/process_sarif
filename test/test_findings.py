@@ -54,8 +54,8 @@ def archive(root, files):
 
 
 def details(result, tracked=None, config_rules=(), tools=None):
-    result['config'] = {**result['config'], 'config_rules': [
-        {'tool': tool, 'rule': rule} for tool, rule in config_rules]}
+    result['config'] = {**result['config'], 'category_rules': [
+        {'tool': tool, 'rule': rule, 'category': 'setup'} for tool, rule in config_rules]}
     return ''.join(findings.package_details(
         result, tracked or {}, tools or result['tools']).values())
 
@@ -184,9 +184,11 @@ def test_each_tool_with_results_is_a_collapsed_group_in_tool_order(tmp_path):
 
     page = details(result, tools=['ament_copyright', 'cpplint', 'cppcheck'])
 
-    copyright_group = page.index('<details class="tool"><summary><span class="findings">'
-                                 'ament_copyright: 1 finding</span></summary>')
-    assert copyright_group < page.index('cppcheck: 1 finding')
+    copyright_group = page.index(
+        '<details class="tool"><summary><span class="findings group" data-tool="ament_copyright" '
+        'data-counts="{&quot;findings&quot;: 1}">ament_copyright: '
+        '<span class="label">1 finding</span></span></summary>')
+    assert copyright_group < page.index('data-tool="cppcheck"')
     assert 'cpplint' not in page  # no results, so no group
 
 

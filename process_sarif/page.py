@@ -16,6 +16,7 @@
 
 from collections import Counter
 import html
+import json
 import re
 
 from . import findings as details
@@ -59,6 +60,7 @@ button.toggle { background: none; border: none; padding: 0; font: inherit; font-
 button.toggle::before { content: "\\25B8\\00a0"; }
 button.toggle[aria-expanded="true"]::before { content: "\\25BE\\00a0"; }
 details { margin: 0.3em 0; }
+small.hidden-note { color: var(--muted); }
 """
 
 # Each package's results are in packages/<name>.json, fetched the first time it is opened.
@@ -115,6 +117,49 @@ function loadResults(row) {
       [...lists, ...changes].forEach(showError);
     });
 }
+// Unticking a category in the By category table hides its results from the package table.
+const categories = JSON.parse(document.getElementById('categories').textContent);
+const setupCategories = new Set(categories.filter(c => c.setup).map(c => c.id));
+function noun(n, word) {
+  return n + ' ' + word + (n === 1 ? '' : 's');
+}
+function cellLabel(counts, hidden, tracked) {
+  let findings = 0, config = 0, off = 0;
+  for (const [category, n] of Object.entries(counts)) {
+    if (hidden.has(category)) off += n;
+    else if (setupCategories.has(category)) config += n;
+    else findings += n;
+  }
+  let css = 'clean', label = 'no findings';
+  if (findings) { css = 'findings'; label = noun(findings, 'finding'); }
+  else if (config) { css = 'config'; label = noun(config, 'config error'); }
+  if (tracked) { css = 'tracked'; label += ', ' + tracked + ' tracked'; }
+  return {css, label, off};
+}
+function applyFilter() {
+  const hidden = new Set([...document.querySelectorAll('input.category')]
+    .filter(input => !input.checked).map(input => input.dataset.category));
+  categories.forEach(c => document.body.classList.toggle('hide-' + c.id, hidden.has(c.id)));
+  document.querySelectorAll('span.group[data-counts]').forEach(span => {
+    const {css, label} = cellLabel(JSON.parse(span.dataset.counts), hidden, 0);
+    span.className = css + ' group';
+    span.querySelector('.label').textContent = label;
+  });
+  document.querySelectorAll('td[data-counts]').forEach(td => {
+    const {css, label, off} = cellLabel(
+      JSON.parse(td.dataset.counts), hidden, Number(td.dataset.tracked || 0));
+    td.className = css;
+    td.querySelector('.label').textContent = label;
+    td.querySelector('.hidden-note').textContent = off ? ' (' + off + ' hidden)' : '';
+  });
+  document.querySelectorAll('details.tool').forEach(group => {
+    group.hidden = [...group.querySelectorAll('div.rule')]
+      .every(rule => hidden.has(rule.dataset.category));
+  });
+}
+document.querySelectorAll('input.category').forEach(
+  input => input.addEventListener('change', applyFilter));
+applyFilter();
 function setOpen(button, open) {
   const row = document.getElementById(button.getAttribute('aria-controls'));
   row.hidden = !open;
@@ -149,14 +194,16 @@ def render(report: dict, summary: dict, tools: list, totals: dict) -> str:
         f'<td>{esc(c["detail"])}</td></tr>' for c in summary['checks'])
     unparsed = ''.join(f'<li>{esc(p)}</li>' for p in report['unparsed_sarif'])
     header = ''.join(f'<th>{esc(tool)}</th>' for tool in tools)
+    categories = details.Categories(report['config'])
+    hide = ' '.join(f'hide-{c}' for c in sorted(categories.hidden))
     page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <title>{title}</title>
-<style>{STYLE}</style>
+<style>{STYLE}{_category_style(categories)}</style>
 </head>
-<body data-results="packages/">
+<body data-results="packages/" class="{hide}">
 <h1>{title}</h1>
 <p class="banner {status}"><strong>Status: {status}</strong></p>
 <table>
@@ -172,6 +219,12 @@ Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 <th>No findings</th><th>Findings</th><th>Config errors only</th><th>Not run</th></tr>
 {_tool_rows(tools, totals)}
 </table>
+<h2>By category</h2>
+<p>Untick a category to hide its results from the package table below.</p>
+<table>
+<tr><th>Show</th><th>Category</th><th>Results</th><th>Packages</th></tr>
+{_category_rows(report, categories)}
+</table>
 <h2>By package</h2>
 {LEGEND}
 <details>
@@ -186,9 +239,10 @@ Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 </table>
 <h2>SARIF that could not be parsed</h2>
 <ul>{unparsed or '<li>none</li>'}</ul>
+<script type="application/json" id="categories">{_category_json(categories)}</script>
 <script>{SCRIPT}</script>
-<noscript><style>tr.detail {{ display: table-row; }}
-#expand-all, #collapse-all {{ display: none; }}</style></noscript>
+<noscript><style>tr.detail {{ display: table-row; }} div.rule {{ display: block !important; }}
+#expand-all, #collapse-all, input.category {{ display: none; }}</style></noscript>
 </body>
 </html>
 """
@@ -207,8 +261,38 @@ def _tool_rows(tools: list, totals: dict) -> str:
         for tool in tools)
 
 
+def _category_style(categories) -> str:
+    return ''.join(f'body.hide-{c["id"]} div.rule[data-category="{c["id"]}"] '
+                   '{ display: none; }\n' for c in categories.all)
+
+
+def _category_json(categories) -> str:
+    data = [{'id': c['id'], 'label': c['label'], 'setup': c['id'] in categories.setup}
+            for c in categories.all]
+    # The JSON sits in a script element, so no "<" may end it early.
+    return json.dumps(data).replace('<', '\\u003c')
+
+
+def _category_rows(report: dict, categories) -> str:
+    results, packages = Counter(), Counter()
+    for entry in report['packages'].values():
+        in_package = Counter()
+        for counts in entry.values():
+            in_package.update(counts['categories'])
+        results.update(in_package)
+        packages.update(category for category, n in in_package.items() if n)
+    rows = []
+    for c in categories.all:
+        checked = '' if c['id'] in categories.hidden else ' checked'
+        rows.append(
+            f'<tr><td><input type="checkbox" class="category" data-category="{esc(c["id"])}"'
+            f'{checked} aria-label="Show {esc(c["label"])}"></td><th>{esc(c["label"])}</th>'
+            f'<td>{results[c["id"]]}</td><td>{packages[c["id"]]}</td></tr>')
+    return ''.join(rows)
+
+
 def _package_rows(report: dict, tools: list) -> str:
-    rules = details.config_rules(report)
+    categories = details.Categories(report['config'])
     known = report['known_issues']['findings']
     tracked = Counter((i['package'], i['tool']) for i in known if i['present'])
     detail = details.package_details(
@@ -216,7 +300,8 @@ def _package_rows(report: dict, tools: list) -> str:
     changes = report.get('changes') or {}
     rows = []
     for package, entry in sorted(report['packages'].items()):
-        cells = ''.join(_cell(package, tool, entry.get(tool), rules, tracked) for tool in tools)
+        cells = ''.join(_cell(package, tool, entry.get(tool), categories, tracked)
+                        for tool in tools)
         name = esc(package)
         if package not in detail:
             rows.append(f'<tr><th>{name}</th>{cells}</tr>')
@@ -231,16 +316,23 @@ def _package_rows(report: dict, tools: list) -> str:
     return ''.join(rows)
 
 
-def _cell(package: str, tool: str, counts, rules: set, tracked: Counter) -> str:
-    css, label = details.status(tool, counts, rules)
+def _cell(package: str, tool: str, counts, categories, tracked: Counter) -> str:
+    """Return one tool's cell for one package, leaving out categories hidden by default."""
+    css, label = details.status(tool, counts, categories, categories.hidden)
     if counts is None:
         return f'<td class="{css}">{label}</td>'
     delta = counts.get('delta')
     delta_text = f' <small>({delta:+d})</small>' if delta else ''
     top = ', '.join(f'{esc(rule)}: {n}' for rule, n in list(counts['rules'].items())[:5])
-    if tracked[(package, tool)]:
-        css, label = 'tracked', f'{label}, {tracked[(package, tool)]} tracked'
-    return f'<td class="{css}" title="{top}">{label}{delta_text}</td>'
+    n_tracked = tracked[(package, tool)]
+    if n_tracked:
+        css, label = 'tracked', f'{label}, {n_tracked} tracked'
+    off = sum(n for c, n in counts['categories'].items() if c in categories.hidden)
+    note = f' ({off} hidden)' if off else ''
+    data = esc(json.dumps(counts['categories'], sort_keys=True))
+    return (f'<td class="{css}" title="{top}" data-counts="{data}" data-tracked="{n_tracked}">'
+            f'<span class="label">{label}</span><small class="hidden-note">{note}</small>'
+            f'{delta_text}</td>')
 
 
 def _link(issue: dict) -> str:
