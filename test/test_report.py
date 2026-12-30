@@ -380,3 +380,16 @@ def test_findings_open_inline_under_their_package_row(tmp_path):
     detail_row = page.index('<tr class="detail" id="pkg-rcl" hidden><td colspan="2">')
     assert page.index(toggle) < detail_row < page.index('<tr><th>rcutils</th>')
     assert 'cppcheck nullPointer' in page[detail_row:page.index('<tr><th>rcutils</th>')]
+
+
+def test_tool_order_puts_listed_tools_first_and_the_rest_after(tmp_path):
+    root = make_archive_dir(tmp_path, {
+        ('rcl', 'a.sarif'): sarif('cppcheck', []),
+        ('rcl', 'b.sarif'): sarif('ament_copyright', []),
+        ('rcl', 'c.sarif'): sarif('Cobra', []),
+    })
+    result = report.load_archive_dir(root)
+    result['tool_order'] = ['ament_copyright', 'missing_tool']
+
+    assert report.ordered_tools(result) == ['ament_copyright', 'Cobra', 'cppcheck']
+    assert '<th>ament_copyright</th><th>Cobra</th><th>cppcheck</th>' in report.render_html(result)

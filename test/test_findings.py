@@ -55,6 +55,11 @@ def archive(root, files):
     return report.load_archive_dir(root)
 
 
+def details(result, tracked=None, config_rules=frozenset()):
+    return ''.join(findings.package_details(
+        result, tracked or {}, config_rules, result['tools'], report.status).values())
+
+
 def test_parse_repos_reads_vcs_export():
     repos = findings.parse_repos(REPOS)
 
@@ -119,7 +124,7 @@ def test_detail_explains_documented_and_undocumented_rules(tmp_path):
                             'text': 'Uses a gone object.',
                             'url': 'https://cwe.mitre.org/data/definitions/562.html'}]
 
-    page = ''.join(findings.package_details(result, {}, set()).values())
+    page = details(result)
 
     cwe = 'https://cwe.mitre.org/data/definitions/562.html'
     assert f'Uses a gone object. (<a href="{cwe}">' in page
@@ -135,7 +140,7 @@ def test_file_an_issue_link_carries_the_details(tmp_path):
     ])})
     result['report_url'] = 'https://example.com/report/'
 
-    page = ''.join(findings.package_details(result, {}, set()).values())
+    page = details(result)
     href = html.unescape(page.split('href="https://github.com/ros2/rclcpp/issues/new?')[1]
                          .split('"')[0])
     query = urllib.parse.parse_qs(href)
@@ -156,7 +161,7 @@ def test_config_errors_and_tracked_findings_route_correctly(tmp_path):
         'title': 'Null pointer in rclcpp', 'url': 'https://github.com/ros2/rclcpp/issues/9'}}
 
     config_rules = {('cppcheck', 'misra-config')}
-    page = ''.join(findings.package_details(result, tracked, config_rules).values())
+    page = details(result, tracked, config_rules)
 
     assert f'{findings.DEFAULT_ISSUES}/new?' in page
     assert 'misra-config+in+rclcpp+%28analysis+setup%29' in page
@@ -173,3 +178,21 @@ def test_rule_docs_reject_bad_entries(tmp_path):
     path.write_text('[[rules]]\n')
     with pytest.raises(ValueError, match='unknown tables rules'):
         findings.load_rule_docs(str(path))
+
+
+def test_each_tool_with_results_is_a_collapsed_group_in_tool_order(tmp_path):
+    result = archive(tmp_path, {
+        ('rclcpp', 'cppcheck.sarif'): sarif(
+            'cppcheck', [('nullPointer', '/spaceros_ws/src/rclcpp/rclcpp/a.cpp', 1, 'x')]),
+        ('rclcpp', 'copyright.sarif'): sarif(
+            'ament_copyright', [('missing-copyright-notice', 'a.cpp', 1, 'x')]),
+        ('rclcpp', 'cpplint.sarif'): sarif('cpplint', []),
+    })
+
+    page = ''.join(findings.package_details(
+        result, {}, set(), ['ament_copyright', 'cpplint', 'cppcheck'], report.status).values())
+
+    copyright_group = page.index('<details class="tool"><summary><span class="findings">'
+                                 'ament_copyright: 1 finding</span></summary>')
+    assert copyright_group < page.index('cppcheck: 1 finding')
+    assert 'cpplint' not in page  # no results, so no group

@@ -220,6 +220,12 @@ def summarize(report: dict) -> dict:
     return {'status': max((c['status'] for c in checks), key=order.index), 'checks': checks}
 
 
+def ordered_tools(report: dict) -> list:
+    """Return the report's tools in its tool_order, then any others alphabetically."""
+    order = [tool for tool in report.get('tool_order', []) if tool in report['tools']]
+    return order + [tool for tool in report['tools'] if tool not in order]
+
+
 def tool_totals(report: dict) -> dict:
     """Return, per tool, the packages it produced SARIF for and its total result count."""
     totals = {tool: {'packages': 0, 'results': 0, 'status': Counter()}
@@ -237,7 +243,7 @@ def tool_totals(report: dict) -> dict:
 def render_html(report: dict) -> str:
     """Render the report as a self-contained HTML page."""
     esc = html.escape
-    tools = report['tools']
+    tools = ordered_tools(report)
     totals = tool_totals(report)
     known = report.get('known_issues', {'findings': [], 'gaps': []})
     tracked = Counter()
@@ -245,7 +251,7 @@ def render_html(report: dict) -> str:
         if issue['present']:
             tracked[(issue['package'], issue['tool'])] += 1
     tracked_by_rule = {(i['package'], i['tool'], i['rule']): i for i in known['findings']}
-    detail = details.package_details(report, tracked_by_rule, CONFIG_RULES)
+    detail = details.package_details(report, tracked_by_rule, CONFIG_RULES, tools, status)
     rows = []
     for package, entry in sorted(report['packages'].items()):
         cells = []
@@ -275,7 +281,7 @@ def render_html(report: dict) -> str:
         + ''.join(f'<td class="{css}">{t["status"][css]}</td>'
                   for css in ('clean', 'findings', 'config', 'none'))
         + '</tr>'
-        for tool, t in totals.items())
+        for tool, t in ((tool, totals[tool]) for tool in tools))
     unparsed = ''.join(f'<li>{esc(p)}</li>' for p in report['unparsed_sarif'])
     summary_info = report.get('summary') or summarize(report)
     checks = ''.join(
@@ -336,6 +342,7 @@ td.config, span.config {{ background: #fff2cc; }}
 td.none, span.none {{ background: #eeeeee; color: #666; }}
 span {{ padding: 0 0.3em; }}
 div.rule {{ margin-left: 1.5em; }}
+details.tool > summary {{ font-weight: bold; cursor: pointer; }}
 tr.detail > td {{ text-align: left; background: #fafafa; }}
 button.toggle {{ background: none; border: none; padding: 0; font: inherit; font-weight: bold;
   cursor: pointer; color: #1155cc; text-align: left; }}
@@ -431,6 +438,8 @@ def main(argv=None):
     parser.add_argument('--report-url', help='public URL of this report, quoted in new issues')
     parser.add_argument('--known-issues-url', help='where to edit the known issues file')
     parser.add_argument('--rerun-url', help='where to regenerate the report')
+    parser.add_argument('--tool-order', default='',
+                        help='comma-separated tools to show first, in this order')
     args = parser.parse_args(argv)
 
     report = load_archive(args.archive)
@@ -442,6 +451,7 @@ def main(argv=None):
     if args.rule_docs:
         report['rule_docs'] = details.load_rule_docs(args.rule_docs)
     report['report_url'] = args.report_url
+    report['tool_order'] = [tool for tool in args.tool_order.split(',') if tool]
     report['links'] = {'known_issues': args.known_issues_url, 'rerun': args.rerun_url}
     report['summary'] = summarize(report)
     os.makedirs(args.output, exist_ok=True)

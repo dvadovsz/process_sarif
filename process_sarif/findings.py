@@ -137,19 +137,29 @@ def issue_body(package: str, tool: str, rule: str, n: int, doc: Optional[dict],
     return '\n'.join(lines)
 
 
-def package_details(report: dict, tracked: dict, config_rules: set) -> dict:
-    """Return {package: HTML} listing every rule that reported, for each package with results."""
+def package_details(report: dict, tracked: dict, config_rules: set, tools: list,
+                    label) -> dict:
+    """Return {package: HTML} for each package with results.
+
+    Each tool with results gets a collapsed group of the rules it reported, in the order of tools.
+    label(tool, counts) gives the group's (css class, summary text).
+    """
     esc = html.escape
     docs = {(d['tool'], d['rule']): d for d in report.get('rule_docs', [])}
     sections = {}
     for package, entry in sorted(report['packages'].items()):
-        blocks = []
-        for tool, counts in sorted(entry.items()):
-            for rule, n in counts['rules'].items():
-                config = (tool, rule) in config_rules
-                blocks.append(
-                    _rule_block(package, tool, rule, n, counts, docs, tracked, report, config))
-        if not blocks:
+        groups = []
+        for tool in tools:
+            counts = entry.get(tool)
+            if not counts or not counts['results']:
+                continue
+            blocks = [_rule_block(package, tool, rule, n, counts, docs, tracked, report,
+                                  (tool, rule) in config_rules)
+                      for rule, n in counts['rules'].items()]
+            css, text = label(tool, counts)
+            groups.append(f'<details class="tool"><summary><span class="{css}">{esc(tool)}: '
+                          f'{esc(text)}</span></summary>\n{"".join(blocks)}</details>\n')
+        if not groups:
             continue
         issues, own = issues_url(package, report)
         source = report['package_sources'].get(package)
@@ -162,7 +172,7 @@ def package_details(report: dict, tracked: dict, config_rules: set) -> dict:
         else:
             where = ('The archive does not show which repository this package comes from. '
                      f'File issues at <a href="{esc(issues)}">{esc(issues)}</a>.')
-        sections[package] = f'<p>{where}</p>\n{"".join(blocks)}'
+        sections[package] = f'<p>{where}</p>\n{"".join(groups)}'
     return sections
 
 
