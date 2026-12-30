@@ -24,6 +24,7 @@ import tarfile
 import tempfile
 import tomllib
 
+from . import findings as details
 from .sarif import SarifFile
 
 REPORT_VERSION = 1
@@ -39,6 +40,7 @@ def load_archive_dir(root: pathlib.Path) -> dict:
     results_dir = root / 'build'
     packages = {}
     tools = set()
+    tool_info = {}
     unparsed = []
     for sarif_path in sorted(results_dir.glob('*/test_results/*/*.sarif')):
         package = sarif_path.relative_to(results_dir).parts[0]
@@ -54,23 +56,44 @@ def load_archive_dir(root: pathlib.Path) -> dict:
             continue
         tool = str(sarif.tool.name)
         tools.add(tool)
-        counts = entry.setdefault(tool, {'results': 0, 'levels': Counter(), 'rules': Counter()})
+        if sarif.tool.informationUri.startswith('https://'):
+            tool_info[tool] = sarif.tool.informationUri
+        counts = entry.setdefault(
+            tool, {'results': 0, 'levels': Counter(), 'rules': Counter(), 'examples': {}})
         for result in sarif.results:
+            rule = rule_name(tool, result)
             counts['results'] += 1
             counts['levels'][str(result.level) if result.level else 'unknown'] += 1
-            counts['rules'][rule_name(tool, result)] += 1
+            counts['rules'][rule] += 1
+            examples = counts['examples'].setdefault(rule, [])
+            if len(examples) < details.EXAMPLES_PER_RULE:
+                examples.append({
+                    'path': result.artifact.get_path() if result.artifact else '',
+                    'line': result.region.startLine if result.region else -1,
+                    'message': str(result.message),
+                })
     for entry in packages.values():
         for counts in entry.values():
             counts['levels'] = dict(counts['levels'])
             counts['rules'] = dict(counts['rules'].most_common())
-    return {
+    report = {
         'version': REPORT_VERSION,
         'timestamp': _read(root / 'timestamp'),
         'test_command': _read(root / 'colcon-test-cmd'),
         'tools': sorted(tools),
+        'tool_info': tool_info,
         'packages': packages,
         'unparsed_sarif': unparsed,
+        'repos': details.parse_repos(_read(root / 'vcs-export-exact.repos')),
     }
+    report['package_sources'] = details.package_sources(report)
+    for package, entry in packages.items():
+        for counts in entry.values():
+            for examples in counts['examples'].values():
+                for example in examples:
+                    example['link'] = details.source_link(
+                        example['path'], example['line'], package, report)
+    return report
 
 
 def rule_name(tool: str, result) -> str:
@@ -236,7 +259,10 @@ def render_html(report: dict) -> str:
             if tracked[(package, tool)]:
                 css, label = 'tracked', f'{label}, {tracked[(package, tool)]} tracked'
             cells.append(f'<td class="{css}" title="{top}">{label}{delta_txt}</td>')
-        rows.append(f'<tr><th>{esc(package)}</th>{"".join(cells)}</tr>')
+        name = esc(package)
+        if any(counts['results'] for counts in entry.values()):
+            name = f'<a href="#pkg-{name}">{name}</a>'
+        rows.append(f'<tr><th>{name}</th>{"".join(cells)}</tr>')
     summary = ''.join(
         f'<tr><th>{esc(tool)}</th><td>{t["packages"]}</td><td>{t["results"]}</td>'
         + ''.join(f'<td class="{css}">{t["status"][css]}</td>'
@@ -263,6 +289,28 @@ def render_html(report: dict) -> str:
         f'<td>{"" if i["present"] is None else i["present"]}</td><td>{link(i)}</td></tr>'
         for i in known['findings'])
     known_gaps = ''.join(f'<li>{link(gap)}</li>' for gap in known['gaps'])
+    links = report.get('links', {})
+    known_file = 'the known issues file'
+    if links.get('known_issues'):
+        known_file = f'<a href="{esc(links["known_issues"])}">{known_file}</a>'
+    rerun = 'Regenerate the report'
+    if links.get('rerun'):
+        rerun = f'<a href="{esc(links["rerun"])}">Regenerate the report</a>'
+    instructions = f"""<p>Each package below lists every rule that reported, what the rule means,
+up to {details.EXAMPLES_PER_RULE} examples linked to the line at the exact commit analyzed, and
+what to do about it. To track a finding:</p>
+<ol>
+<li>Use <em>Search existing issues</em> to check whether it is already reported.</li>
+<li>If it is not, use <em>file an issue</em>. It opens a new issue in the package's repository
+with the rule, the count, and the examples filled in. When the archive does not show the
+repository, it opens one in Space ROS instead.</li>
+<li>Copy the <em>Known issues entry</em> into {known_file} and replace
+<code>&lt;the issue URL&gt;</code> with the new issue's URL.</li>
+<li>{rerun}. The finding is then marked <span class="tracked">tracked</span> and turns the
+status red until a later archive no longer has it.</li>
+</ol>"""
+    tracked_by_rule = {(i['package'], i['tool'], i['rule']): i for i in known['findings']}
+    detail = details.render_details(report, tracked_by_rule, instructions, CONFIG_RULES)
     header = ''.join(f'<th>{esc(tool)}</th>' for tool in tools)
     return f"""<!DOCTYPE html>
 <html lang="en">
@@ -282,6 +330,8 @@ td.findings, span.findings {{ background: #fce5cd; }}
 td.config, span.config {{ background: #fff2cc; }}
 td.none, span.none {{ background: #eeeeee; color: #666; }}
 span {{ padding: 0 0.3em; }}
+div.rule {{ margin-left: 1.5em; }}
+details {{ margin: 0.3em 0; }}
 </style>
 </head>
 <body>
@@ -315,7 +365,8 @@ Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 {summary}
 </table>
 <h2>By package</h2>
-<p>Each cell is one tool on one package: <span class="clean">no findings</span>,
+<p>Package names link to their <a href="#details">findings detail</a>. Each cell is one tool on
+one package: <span class="clean">no findings</span>,
 <span class="findings">findings</span> in the code,
 <span class="config">config errors</span> when the tool reported only problems with its own setup,
 <span class="tracked">tracked</span> when a finding with an open issue is still present,
@@ -328,6 +379,7 @@ Hover a cell for its most frequent rules.</p>
 </table>
 <h2>SARIF that could not be parsed</h2>
 <ul>{unparsed or '<li>none</li>'}</ul>
+{detail}
 </body>
 </html>
 """
@@ -347,6 +399,10 @@ def main(argv=None):
     parser.add_argument('-o', '--output', default='report', help='output directory')
     parser.add_argument('--previous', help='report.json from an earlier archive, for deltas')
     parser.add_argument('--known-issues', help='TOML file of tracked findings and analysis gaps')
+    parser.add_argument('--rule-docs', help='TOML file of [[rule]] descriptions and links')
+    parser.add_argument('--report-url', help='public URL of this report, quoted in new issues')
+    parser.add_argument('--known-issues-url', help='where to edit the known issues file')
+    parser.add_argument('--rerun-url', help='where to regenerate the report')
     args = parser.parse_args(argv)
 
     report = load_archive(args.archive)
@@ -355,6 +411,10 @@ def main(argv=None):
             add_deltas(report, json.load(f))
     if args.known_issues:
         add_known_issues(report, load_known_issues(args.known_issues))
+    if args.rule_docs:
+        report['rule_docs'] = details.load_rule_docs(args.rule_docs)
+    report['report_url'] = args.report_url
+    report['links'] = {'known_issues': args.known_issues_url, 'rerun': args.rerun_url}
     report['summary'] = summarize(report)
     os.makedirs(args.output, exist_ok=True)
     with open(os.path.join(args.output, 'report.json'), 'w', encoding='utf-8') as f:

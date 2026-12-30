@@ -1,0 +1,174 @@
+# Copyright 2026 PickNik Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+import html
+import json
+import urllib.parse
+
+import pytest
+
+from process_sarif import findings, report
+
+REPOS = """repositories:
+  rclcpp:
+    type: git
+    url: https://github.com/ros2/rclcpp.git
+    version: c1144a10c533c7aefda67482a967ef2b6202c23c
+  rcl:
+    type: git
+    url: https://gitlab.example.com/ros2/rcl.git
+    version: 0123456
+"""
+
+
+def sarif(tool, results):
+    """results: list of (rule, uri, line, message)."""
+    return json.dumps({'version': '2.1.0', 'runs': [{
+        'tool': {'driver': {'name': tool, 'informationUri': f'https://example.com/{tool}'}},
+        'results': [{
+            'ruleId': rule, 'level': 'warning', 'message': {'text': message},
+            'locations': [{'physicalLocation': {
+                'artifactLocation': {'uri': uri}, 'region': {'startLine': line}}}],
+        } for rule, uri, line, message in results],
+    }]})
+
+
+def archive(root, files):
+    root.mkdir(parents=True, exist_ok=True)
+    (root / 'timestamp').write_text('20261228T232223Z\n')
+    (root / 'vcs-export-exact.repos').write_text(REPOS)
+    for (package, name), text in files.items():
+        path = root / 'build' / package / 'test_results' / package / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+    return report.load_archive_dir(root)
+
+
+def test_parse_repos_reads_vcs_export():
+    repos = findings.parse_repos(REPOS)
+
+    assert repos['rclcpp'] == {'url': 'https://github.com/ros2/rclcpp.git',
+                               'version': 'c1144a10c533c7aefda67482a967ef2b6202c23c'}
+    assert findings.parse_repos(None) == {}
+
+
+def test_examples_link_to_the_line_at_the_analyzed_commit(tmp_path):
+    result = archive(tmp_path, {
+        ('rclcpp', 'cppcheck.sarif'): sarif('cppcheck', [
+            ('danglingLifetime', '/spaceros_ws/src/rclcpp/rclcpp/src/node.cpp', 88, 'dangling'),
+            ('missingReturn', '/opt/ros/spaceros/include/other.hpp', 3, 'installed header'),
+        ]),
+        ('rclcpp', 'uncrustify.sarif'): sarif('uncrustify', [
+            ('non-compliant-code-formatting', 'include/rclcpp/x.hpp', 5, 'format'),
+        ]),
+    })
+
+    examples = result['packages']['rclcpp']['cppcheck']['examples']
+    assert examples['danglingLifetime'][0]['link'] == (
+        'https://github.com/ros2/rclcpp/blob/c1144a10c533c7aefda67482a967ef2b6202c23c/'
+        'rclcpp/src/node.cpp#L88')
+    assert examples['missingReturn'][0]['link'] is None
+    relative = result['packages']['rclcpp']['uncrustify']['examples']
+    assert relative['non-compliant-code-formatting'][0]['link'].endswith(
+        '/rclcpp/include/rclcpp/x.hpp#L5')
+    assert result['tool_info']['cppcheck'] == 'https://example.com/cppcheck'
+
+
+def test_examples_are_capped_per_rule(tmp_path):
+    many = [('nullPointer', '/spaceros_ws/src/rclcpp/rclcpp/a.cpp', line, 'x')
+            for line in range(1, 9)]
+    result = archive(tmp_path, {('rclcpp', 'cppcheck.sarif'): sarif('cppcheck', many)})
+
+    examples = result['packages']['rclcpp']['cppcheck']['examples']['nullPointer']
+
+    assert len(examples) == findings.EXAMPLES_PER_RULE
+
+
+def test_issues_go_to_the_package_repository_or_fall_back_to_space_ros(tmp_path):
+    result = archive(tmp_path, {
+        ('rclcpp', 'cppcheck.sarif'): sarif(
+            'cppcheck', [('nullPointer', '/spaceros_ws/src/rclcpp/rclcpp/a.cpp', 1, 'x')]),
+        ('rcl', 'cppcheck.sarif'): sarif(
+            'cppcheck', [('nullPointer', '/spaceros_ws/src/rcl/rcl/a.c', 1, 'x')]),
+        ('orphan', 'cppcheck.sarif'): sarif('cppcheck', [('nullPointer', 'a.c', 1, 'x')]),
+    })
+
+    assert findings.issues_url('rclcpp', result) == ('https://github.com/ros2/rclcpp/issues', True)
+    # Not on GitHub, and not traceable at all: both fall back to Space ROS.
+    assert findings.issues_url('rcl', result) == (findings.DEFAULT_ISSUES, False)
+    assert findings.issues_url('orphan', result) == (findings.DEFAULT_ISSUES, False)
+
+
+def test_detail_explains_documented_and_undocumented_rules(tmp_path):
+    result = archive(tmp_path, {('rclcpp', 'cppcheck.sarif'): sarif('cppcheck', [
+        ('danglingLifetime', '/spaceros_ws/src/rclcpp/rclcpp/a.cpp', 1, 'dangling'),
+        ('oddRule', '/spaceros_ws/src/rclcpp/rclcpp/b.cpp', 2, 'odd'),
+    ])})
+    result['rule_docs'] = [{'tool': 'cppcheck', 'rule': 'danglingLifetime',
+                            'text': 'Uses a gone object.',
+                            'url': 'https://cwe.mitre.org/data/definitions/562.html'}]
+
+    page = findings.render_details(result, {}, '', set())
+
+    cwe = 'https://cwe.mitre.org/data/definitions/562.html'
+    assert f'Uses a gone object. (<a href="{cwe}">' in page
+    assert ('No documentation found for this rule. The tool is documented at '
+            '<a href="https://example.com/cppcheck">') in page
+    assert 'href="https://github.com/ros2/rclcpp/issues?q=is%3Aissue%20oddRule"' in page
+    assert 'url = &quot;&lt;the issue URL&gt;&quot;' in page
+
+
+def test_file_an_issue_link_carries_the_details(tmp_path):
+    result = archive(tmp_path, {('rclcpp', 'cppcheck.sarif'): sarif('cppcheck', [
+        ('nullPointer', '/spaceros_ws/src/rclcpp/rclcpp/a.cpp', 7, 'Null pointer'),
+    ])})
+    result['report_url'] = 'https://example.com/report/'
+
+    page = findings.render_details(result, {}, '', set())
+    href = html.unescape(page.split('href="https://github.com/ros2/rclcpp/issues/new?')[1]
+                         .split('"')[0])
+    query = urllib.parse.parse_qs(href)
+
+    assert query['title'] == ['cppcheck reports nullPointer in rclcpp']
+    body = query['body'][0]
+    assert '`cppcheck` reports `nullPointer` 1 times in `rclcpp`' in body
+    assert '/rclcpp/a.cpp#L7: Null pointer' in body
+    assert 'Report: https://example.com/report/' in body
+
+
+def test_config_errors_and_tracked_findings_route_correctly(tmp_path):
+    result = archive(tmp_path, {('rclcpp', 'cppcheck.sarif'): sarif('cppcheck', [
+        ('misra-config', '/spaceros_ws/src/rclcpp/rclcpp/a.cpp', 1, 'unknown'),
+        ('nullPointer', '/spaceros_ws/src/rclcpp/rclcpp/a.cpp', 2, 'null'),
+    ])})
+    tracked = {('rclcpp', 'cppcheck', 'nullPointer'): {
+        'title': 'Null pointer in rclcpp', 'url': 'https://github.com/ros2/rclcpp/issues/9'}}
+
+    page = findings.render_details(result, tracked, '', {('cppcheck', 'misra-config')})
+
+    assert f'{findings.DEFAULT_ISSUES}/new?' in page
+    assert 'misra-config+in+rclcpp+%28analysis+setup%29' in page
+    assert ('Tracked in <a href="https://github.com/ros2/rclcpp/issues/9">'
+            'Null pointer in rclcpp</a>') in page
+
+
+def test_rule_docs_reject_bad_entries(tmp_path):
+    path = tmp_path / 'rule_docs.toml'
+    path.write_text('[[rule]]\ntool = "cppcheck"\n')
+    with pytest.raises(ValueError, match='missing rule, text'):
+        findings.load_rule_docs(str(path))
+
+    path.write_text('[[rules]]\n')
+    with pytest.raises(ValueError, match='unknown tables rules'):
+        findings.load_rule_docs(str(path))
