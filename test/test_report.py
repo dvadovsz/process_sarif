@@ -481,7 +481,8 @@ def test_write_report_puts_every_result_in_package_files(tmp_path):
     report.write_report(report.load_archive_dir(root), str(out))
 
     results = json.loads((out / 'packages' / 'rcl.json').read_text())
-    assert len(results['cppcheck']['nullPointer']) == 8
+    assert len(results['results']['cppcheck']['nullPointer']) == 8
+    assert results['added'] == results['removed'] == []
     summary = json.loads((out / 'report.json').read_text())
     assert 'items' not in summary['packages']['rcl']['cppcheck']
     assert summary['summary']['status'] == 'amber'
@@ -497,3 +498,57 @@ def test_package_names_that_cannot_be_file_names_are_not_parsed(tmp_path):
 
     assert result['packages'] == {}
     assert result['unparsed_sarif'] == ['build/-rcl/test_results/-rcl/cppcheck.sarif']
+
+
+def test_changes_list_new_and_gone_results_against_the_previous_run(tmp_path):
+    def run(name, results):
+        data = json.loads(sarif('cppcheck', [rule for rule, _ in results]))
+        for item, (_, uri) in zip(data['runs'][0]['results'], results):
+            item['locations'][0]['physicalLocation']['artifactLocation']['uri'] = uri
+        return make_archive_dir(tmp_path / name, {('rcl', 'cppcheck.sarif'): json.dumps(data)})
+
+    before = run('before', [('nullPointer', 'a.c'), ('nullPointer', 'a.c'), ('leak', 'b.c')])
+    previous = tmp_path / 'previous'
+    report.main([str(before), '-o', str(previous)])
+    now = run('now', [('nullPointer', 'a.c'), ('leak', 'c.c'), ('missingReturn', 'a.c')])
+    out = tmp_path / 'out'
+
+    report.main([str(now), '-o', str(out), '--previous', str(previous / 'report.json')])
+
+    data = json.loads((out / 'packages' / 'rcl.json').read_text())
+    assert [(r['rule'], r['path']) for r in data['added']] == [
+        ('leak', 'c.c'), ('missingReturn', 'a.c')]
+    assert [(r['rule'], r['path']) for r in data['removed']] == [
+        ('leak', 'b.c'), ('nullPointer', 'a.c')]
+    written = json.loads((out / 'report.json').read_text())
+    assert written['changes'] == {'rcl': {'added': 2, 'removed': 2}}
+    assert 'change_items' not in written
+    check = {c['name']: c for c in written['summary']['checks']}[
+        'New results since the previous archive']
+    assert check == {'name': 'New results since the previous archive', 'status': 'amber',
+                     'detail': '2 new and 2 gone, new results in 1 package'}
+    assert written['summary']['totals'] == {
+        'findings': 3, 'config_errors': 0, 'packages_analyzed': 1, 'tools': 1, 'new': 2,
+        'gone': 2}
+    page = (out / 'index.html').read_text()
+    assert 'Since the previous archive: 2 new, 2 gone' in page
+    assert '<ul class="changes" data-kind="added">' in page
+    assert 'aria-controls="pkg-rcl">rcl</button> <small class="new">2 new</small></th>' in page
+
+
+def test_without_earlier_package_files_the_count_change_is_used(tmp_path):
+    root = make_archive_dir(tmp_path / 'archive', {
+        ('rcl', 'cppcheck.sarif'): sarif('cppcheck', ['a']),
+    })
+    previous = tmp_path / 'report.json'
+    previous.write_text(json.dumps({'timestamp': 'x', 'packages': {
+        'rcl': {'cppcheck': {'results': 0}}}}))
+    out = tmp_path / 'out'
+
+    report.main([str(root), '-o', str(out), '--previous', str(previous)])
+
+    written = json.loads((out / 'report.json').read_text())
+    names = [c['name'] for c in written['summary']['checks']]
+    assert 'Change since the previous archive' in names
+    assert 'New results since the previous archive' not in names
+    assert 'Since the previous archive' not in (out / 'index.html').read_text()

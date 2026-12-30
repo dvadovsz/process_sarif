@@ -14,6 +14,7 @@
 
 """Source links, per-package result files, and the per-package findings detail."""
 
+from collections import Counter
 import html
 import json
 import re
@@ -108,11 +109,42 @@ def issues_url(package: str, report: dict) -> tuple:
 
 
 def package_results(report: dict) -> dict:
-    """Return {package: {tool: {rule: [results]}}}, written as one JSON file per package."""
+    """Return {package: {tool: {rule: [results]}}} for every result in the report."""
     files = {}
     for package, tool, rule, result in iter_results(report):
         files.setdefault(package, {}).setdefault(tool, {}).setdefault(rule, []).append(result)
     return files
+
+
+def _key(tool: str, rule: str, result: dict) -> tuple:
+    # Line numbers move when code above a result changes, so they do not identify it.
+    return tool, rule, result['path'], result['message']
+
+
+def diff_results(current: dict, previous: dict) -> dict:
+    """Return {'added': [...], 'removed': [...]} between two {tool: {rule: [results]}} maps.
+
+    A result is identified by its tool, rule, path, and message. Each listed result also names
+    its tool and rule.
+    """
+    def flatten(results):
+        return [(_key(tool, rule, result), {'tool': tool, 'rule': rule, **result})
+                for tool, rules in results.items() for rule, items in rules.items()
+                for result in items]
+    before = Counter(key for key, _ in flatten(previous))
+    now = Counter(key for key, _ in flatten(current))
+    added, removed = [], []
+    for key, result in flatten(current):
+        if before[key]:
+            before[key] -= 1
+        else:
+            added.append(result)
+    for key, result in flatten(previous):
+        if now[key]:
+            now[key] -= 1
+        else:
+            removed.append(result)
+    return {'added': added, 'removed': removed}
 
 
 def issue_body(package: str, tool: str, rule: str, n: int, doc: Optional[dict],
@@ -168,8 +200,28 @@ def package_details(report: dict, tracked: dict, tools: list, label, is_config) 
                      f'File issues at <a href="{esc(issues)}">{esc(issues)}</a>.')
         results = esc(f'packages/{package}.json')
         sections[package] = (f'<p>{where} <a class="results-file" href="{results}">'
-                             f'All results as JSON</a>.</p>\n{"".join(groups)}')
+                             f'All results as JSON</a>.</p>\n{_changes(package, report)}'
+                             f'{"".join(groups)}')
     return sections
+
+
+def _changes(package: str, report: dict) -> str:
+    """Return the collapsed list of results added and removed since the previous archive."""
+    changes = report.get('changes')
+    if changes is None:
+        return ''
+    counts = changes.get(package)
+    if counts is None:
+        return '<p>No earlier results for this package to compare with.</p>\n'
+    if not counts['added'] and not counts['removed']:
+        return '<p>No results added or removed since the previous archive.</p>\n'
+    lists = ''.join(
+        f'<h4>{title}</h4><ul class="changes" data-kind="{kind}">'
+        f'<li>{_count(counts[kind], "result")}, loaded when the package is opened.</li></ul>'
+        for kind, title in (('added', 'New'), ('removed', 'Gone')) if counts[kind])
+    return (f'<details class="changes"><summary><span class="new">Since the previous archive: '
+            f'{counts["added"]} new, {counts["removed"]} gone</span></summary>\n'
+            f'{lists}</details>\n')
 
 
 def _rule_block(package, tool, rule, n, counts, docs, tracked, report, config):

@@ -16,7 +16,7 @@ All of the following tools are run with `ros2 run process_sarif <tool_name>` aft
     - This tool generates visualizations. Currently, it creates a `spaceros_ws/level_count.png` histogram that displays how many Results are present at each warning level (Error, Warning, Unknown).
 - report
     - This tool summarizes a build results archive from `make_build_archive`, as a `.tar.bz2` or an extracted directory. Run it as `ros2 run process_sarif report <archive> -o <output dir>`. It writes `index.html`, `report.json` with the counts and an overall red, amber, or green status, and `packages/<package>.json` with every result. It reads the raw SARIF under `build/` in the archive. Options:
-        - `--previous <report.json>` compares with an earlier report. A tool that stopped producing SARIF for a package turns the status red.
+        - `--previous <report.json>` compares with an earlier report. A tool that stopped producing SARIF for a package turns the status red. When the earlier report's `packages/` files are beside it, each package also lists the results added and removed since then, matched by tool, rule, file, and message.
         - `--known-issues <file.toml>` lists `[[finding]]` entries that already have an issue and `[[gap]]` entries for known limits of the analysis.
         - `--rule-docs <file.toml>` lists `[[rule]]` entries that say what each rule means.
         - `--config <file.toml>` sets the title, the workspace path, the fallback issue tracker, the tool order, and the rules that report analyzer setup errors.

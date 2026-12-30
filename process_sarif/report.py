@@ -197,6 +197,35 @@ def add_deltas(report: dict, previous: dict) -> None:
         if tool not in report['packages'].get(package, {}))
 
 
+def load_previous_results(previous_report: str, packages) -> dict:
+    """Return {package: {tool: {rule: [results]}}} from the package files beside a report.json.
+
+    Packages without a file are left out. A report from before these files existed has none.
+    """
+    directory = pathlib.Path(previous_report).parent / 'packages'
+    results = {}
+    for package in packages:
+        path = directory / f'{package}.json'
+        if details.PACKAGE_NAME.fullmatch(package) and path.is_file():
+            data = json.loads(path.read_text())
+            if isinstance(data, dict) and isinstance(data.get('results'), dict):
+                results[package] = data['results']
+    return results
+
+
+def add_changes(report: dict, previous_results: dict) -> None:
+    """Record, per package with earlier results, the results added and removed since then."""
+    current = details.package_results(report)
+    report['changes'] = {}
+    report['change_items'] = {}
+    for package in report['packages']:
+        if package not in previous_results:
+            continue
+        diff = details.diff_results(current.get(package, {}), previous_results[package])
+        report['change_items'][package] = diff
+        report['changes'][package] = {kind: len(items) for kind, items in diff.items()}
+
+
 def add_known_issues(report: dict, known: dict) -> None:
     """Record, for each tracked finding, how many matching results this archive has.
 
@@ -233,6 +262,9 @@ def summarize(report: dict) -> dict:
         finding_packages += has_findings
         config_packages += has_config
     analyzed = sum(1 for entry in report['packages'].values() if entry)
+    changes = report.get('changes', {})
+    added = sum(c['added'] for c in changes.values())
+    removed = sum(c['removed'] for c in changes.values())
     checks = [
         {'name': 'Analyzers run', 'status': 'green' if analyzed else 'red',
          'detail': f'{_count(len(report["tools"]), "tool")} on {_count(analyzed, "package")}'},
@@ -257,13 +289,25 @@ def summarize(report: dict) -> dict:
              'status': 'red' if missing else 'green',
              'detail': (f'{_count(len(missing), "package and tool")} lost: {lost}'
                         + (', ...' if len(missing) > 5 else '')) if missing else 'none lost'},
-            {'name': 'Change since the previous archive',
-             'status': 'amber' if increase else 'green',
-             'detail': f'{increase} more results where counts went up, '
-                       f'{delta:+d} net across all tools'},
         ]
+        if changes:
+            changed = sum(1 for c in changes.values() if c['added'])
+            checks.append({'name': 'New results since the previous archive',
+                           'status': 'amber' if added else 'green',
+                           'detail': f'{added} new and {removed} gone, new results in '
+                                     f'{_count(changed, "package")}'})
+        else:
+            checks.append({'name': 'Change since the previous archive',
+                           'status': 'amber' if increase else 'green',
+                           'detail': f'{increase} more results where counts went up, '
+                                     f'{delta:+d} net across all tools'})
     order = ('green', 'amber', 'red')
-    return {'status': max((c['status'] for c in checks), key=order.index), 'checks': checks}
+    totals = {'findings': findings, 'config_errors': config, 'packages_analyzed': analyzed,
+              'tools': len(report['tools'])}
+    if changes:
+        totals.update(new=added, gone=removed)
+    return {'status': max((c['status'] for c in checks), key=order.index), 'checks': checks,
+            'totals': totals}
 
 
 def ordered_tools(report: dict) -> list:
@@ -321,9 +365,11 @@ def render_html(report: dict) -> str:
         if package not in detail:
             rows.append(f'<tr><th>{name}</th>{"".join(cells)}</tr>')
             continue
+        new = report.get('changes', {}).get(package, {}).get('added')
+        marker = f' <small class="new">{new} new</small>' if new else ''
         rows.append(
             f'<tr><th><button type="button" class="toggle" aria-expanded="false" '
-            f'aria-controls="pkg-{name}">{name}</button></th>{"".join(cells)}</tr>\n'
+            f'aria-controls="pkg-{name}">{name}</button>{marker}</th>{"".join(cells)}</tr>\n'
             f'<tr class="detail" id="pkg-{name}" data-package="{name}" hidden>'
             f'<td colspan="{len(tools) + 1}">'
             f'{detail[package]}</td></tr>')
@@ -396,7 +442,8 @@ td.config, span.config {{ background: #fff2cc; }}
 td.none, span.none {{ background: #eeeeee; color: #666; }}
 span {{ padding: 0 0.3em; }}
 div.rule {{ margin-left: 1.5em; }}
-details.tool > summary {{ font-weight: bold; cursor: pointer; }}
+details.tool > summary, details.changes > summary {{ font-weight: bold; cursor: pointer; }}
+span.new, small.new {{ background: #cfe2f3; }}
 tr.detail > td {{ text-align: left; background: #fafafa; }}
 button.toggle {{ background: none; border: none; padding: 0; font: inherit; font-weight: bold;
   cursor: pointer; color: #1155cc; text-align: left; }}
@@ -436,7 +483,8 @@ Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 {summary}
 </table>
 <h2>By package</h2>
-<p>Click a package name to open its findings in place. Each cell is one tool on one package:
+<p>Click a package name to open its findings in place. <small class="new">N new</small> marks a
+package with results that the previous archive did not have. Each cell is one tool on one package:
 <span class="clean">no findings</span>,
 <span class="findings">findings</span> in the code,
 <span class="config">config errors</span> when the tool reported only problems with its own setup,
@@ -473,20 +521,30 @@ function resultItem(result) {{
   li.append(label, ': ' + result.message);
   return li;
 }}
+function changeItem(result) {{
+  const li = resultItem(result);
+  li.prepend(result.tool + ' ' + result.rule + ': ');
+  return li;
+}}
 function loadResults(row) {{
   if (loaded.has(row.id)) return;
   loaded.add(row.id);
   const lists = row.querySelectorAll('ul.results');
+  const changes = row.querySelectorAll('ul.changes');
   fetch(document.body.dataset.results + encodeURIComponent(row.dataset.package) + '.json')
     .then(response => {{
       if (!response.ok) throw new Error(response.status);
       return response.json();
     }})
-    .then(data => lists.forEach(list => list.replaceChildren(
-      ...((data[list.dataset.tool] || {{}})[list.dataset.rule] || []).map(resultItem))))
+    .then(data => {{
+      lists.forEach(list => list.replaceChildren(
+        ...((data.results[list.dataset.tool] || {{}})[list.dataset.rule] || []).map(resultItem)));
+      changes.forEach(list => list.replaceChildren(
+        ...(data[list.dataset.kind] || []).map(changeItem)));
+    }})
     .catch(() => {{
       loaded.delete(row.id);
-      lists.forEach(list => {{ list.firstElementChild.textContent =
+      [...lists, ...changes].forEach(list => {{ list.firstElementChild.textContent =
         'The results could not be loaded. Use the JSON link above.'; }});
     }});
 }}
@@ -538,6 +596,9 @@ def main(argv=None):
     if args.previous:
         with open(args.previous) as f:
             add_deltas(report, json.load(f))
+        previous_results = load_previous_results(args.previous, report['packages'])
+        if previous_results:
+            add_changes(report, previous_results)
     if args.known_issues:
         add_known_issues(report, inputs.load_tables(args.known_issues, ('finding', 'gap')))
     if args.rule_docs:
@@ -550,14 +611,17 @@ def main(argv=None):
 def write_report(report: dict, output: str) -> None:
     """Write index.html, report.json, and packages/<name>.json with every result."""
     os.makedirs(os.path.join(output, 'packages'), exist_ok=True)
+    changes = report.get('change_items', {})
     for package, results in details.package_results(report).items():
+        data = {'results': results, **changes.get(package, {'added': [], 'removed': []})}
         with open(os.path.join(output, 'packages', f'{package}.json'), 'w',
                   encoding='utf-8') as f:
-            json.dump(results, f, separators=(',', ':'), sort_keys=True)
+            json.dump(data, f, separators=(',', ':'), sort_keys=True)
     with open(os.path.join(output, 'index.html'), 'w', encoding='utf-8') as f:
         f.write(render_html(report))
     # report.json has the counts and the summary. The results are in the package files.
-    summary = {**report, 'summary': summarize(report), 'packages': {
+    kept = {key: value for key, value in report.items() if key != 'change_items'}
+    summary = {**kept, 'summary': summarize(report), 'packages': {
         package: {tool: {k: v for k, v in counts.items() if k != 'items'}
                   for tool, counts in entry.items()}
         for package, entry in report['packages'].items()}}

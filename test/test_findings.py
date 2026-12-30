@@ -188,3 +188,16 @@ def test_each_tool_with_results_is_a_collapsed_group_in_tool_order(tmp_path):
                                  'ament_copyright: 1 finding</span></summary>')
     assert copyright_group < page.index('cppcheck: 1 finding')
     assert 'cpplint' not in page  # no results, so no group
+
+
+def test_diff_ignores_line_moves_and_counts_repeats():
+    def item(path, line, message='m'):
+        return {'path': path, 'line': line, 'message': message, 'link': None}
+
+    previous = {'cppcheck': {'x': [item('a.c', 1), item('a.c', 9)]}}
+    current = {'cppcheck': {'x': [item('a.c', 5)], 'y': [item('b.c', 2)]}}
+
+    diff = findings.diff_results(current, previous)
+
+    assert [(r['rule'], r['path']) for r in diff['added']] == [('y', 'b.c')]
+    assert [(r['rule'], r['line']) for r in diff['removed']] == [('x', 9)]
