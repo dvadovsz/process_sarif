@@ -23,21 +23,27 @@ from . import findings as details
 
 esc = html.escape
 
-# Colors follow the system's light or dark setting.
+# Dark colors, used when the system prefers dark or the page's theme button picks it.
+DARK = """
+  color-scheme: dark;
+  --fg: #ddd; --bg: #1e1e1e; --border: #444; --muted: #aaa; --link: #8ab4f8; --detail: #262626;
+  --clean: #274e13; --findings: #783f04; --config: #6b5100; --none: #333; --red: #660000;
+  --new: #073763;
+"""
+
+# Colors follow the system's light or dark setting unless the theme button picked one.
 STYLE = """
 :root {
-  color-scheme: light dark;
+  color-scheme: light;
   --fg: #000; --bg: #fff; --border: #ccc; --muted: #666; --link: #1155cc; --detail: #fafafa;
   --clean: #d9ead3; --findings: #fce5cd; --config: #fff2cc; --none: #eeeeee; --red: #f4cccc;
   --new: #cfe2f3;
 }
+:root[data-theme="dark"] {""" + DARK + """}
 @media (prefers-color-scheme: dark) {
-  :root {
-    --fg: #ddd; --bg: #1e1e1e; --border: #444; --muted: #aaa; --link: #8ab4f8; --detail: #262626;
-    --clean: #274e13; --findings: #783f04; --config: #6b5100; --none: #333; --red: #660000;
-    --new: #073763;
-  }
+  :root:not([data-theme="light"]) {""" + DARK + """}
 }
+#theme { float: right; }
 body { font-family: sans-serif; margin: 2em; color: var(--fg); background: var(--bg); }
 a { color: var(--link); }
 table { border-collapse: collapse; margin-bottom: 2em; }
@@ -61,6 +67,33 @@ button.toggle::before { content: "\\25B8\\00a0"; }
 button.toggle[aria-expanded="true"]::before { content: "\\25BE\\00a0"; }
 details { margin: 0.3em 0; }
 small.hidden-note { color: var(--muted); }
+"""
+
+# Applies a theme picked earlier before the page is drawn. localStorage can be unavailable.
+THEME_HEAD = """
+try {
+  const theme = localStorage.getItem('theme');
+  if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+} catch (error) {}
+"""
+
+# The theme button switches to the other theme and remembers it in this browser.
+THEME = """
+const themeButton = document.getElementById('theme');
+function currentTheme() {
+  return document.documentElement.dataset.theme
+    || (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+}
+function labelTheme() {
+  themeButton.textContent = currentTheme() === 'dark' ? 'Light theme' : 'Dark theme';
+}
+themeButton.addEventListener('click', () => {
+  const theme = currentTheme() === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = theme;
+  try { localStorage.setItem('theme', theme); } catch (error) {}
+  labelTheme();
+});
+labelTheme();
 """
 
 # Each package's results are in packages/<name>.json, fetched the first time it is opened.
@@ -202,8 +235,10 @@ def render(report: dict, summary: dict, tools: list, totals: dict) -> str:
 <meta charset="utf-8">
 <title>{title}</title>
 <style>{STYLE}{_category_style(categories)}</style>
+<script>{THEME_HEAD}</script>
 </head>
 <body data-results="packages/" class="{hide}">
+<button type="button" id="theme">Dark theme</button>
 <h1>{title}</h1>
 <p class="banner {status}"><strong>Status: {status}</strong></p>
 <table>
@@ -240,9 +275,9 @@ Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 <h2>SARIF that could not be parsed</h2>
 <ul>{unparsed or '<li>none</li>'}</ul>
 <script type="application/json" id="categories">{_category_json(categories)}</script>
-<script>{SCRIPT}</script>
+<script>{SCRIPT}{THEME}</script>
 <noscript><style>tr.detail {{ display: table-row; }} div.rule {{ display: block !important; }}
-#expand-all, #collapse-all, input.category {{ display: none; }}</style></noscript>
+#expand-all, #collapse-all, input.category, #theme {{ display: none; }}</style></noscript>
 </body>
 </html>
 """

@@ -122,7 +122,7 @@ def test_html_marks_tools_that_did_not_run_and_escapes_names(tmp_path):
     assert ('<tr><th>rcutils</th><td class="none">not run</td>'
             '<td class="clean" title="" data-counts="{}" data-tracked="0">'
             '<span class="label">no findings</span>') in page
-    assert page.count('<script>') == 1  # only the page's own toggle script
+    assert page.count('<script>') == 2  # only the page's own theme and page scripts
     assert '&lt;script&gt;' in page
 
 
@@ -201,7 +201,7 @@ def test_a_line_number_that_is_not_an_integer_is_dropped(tmp_path, line):
 
     assert result['packages']['rcl']['cppcheck']['items']['nullPointer'][0]['line'] == -1
     page = (out / 'index.html').read_text()
-    assert page.count('<script>') == 1
+    assert page.count('<script>') == 2  # only the page's own theme and page scripts
     assert 'alert' not in page + (out / 'packages' / 'rcl.json').read_text()
 
 
