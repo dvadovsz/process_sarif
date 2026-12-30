@@ -61,8 +61,8 @@ def test_counts_results_per_package_and_tool(tmp_path):
     assert cobra['levels'] == {'warning': 3}
     assert result['packages']['rclcpp'] == {'cppcheck': {'results': 0, 'levels': {}, 'rules': {}}}
     assert report.tool_totals(result) == {
-        'Cobra': {'packages': 1, 'results': 3},
-        'cppcheck': {'packages': 2, 'results': 1},
+        'Cobra': {'packages': 1, 'results': 3, 'status': {'findings': 1, 'none': 1}},
+        'cppcheck': {'packages': 2, 'results': 1, 'status': {'findings': 1, 'clean': 1}},
     }
 
 
@@ -111,7 +111,8 @@ def test_html_marks_tools_that_did_not_run_and_escapes_names(tmp_path):
 
     page = report.render_html(report.load_archive_dir(root))
 
-    assert '<tr><th>rcutils</th><td class="none">not run</td><td title="">0</td></tr>' in page
+    assert ('<tr><th>rcutils</th><td class="none">not run</td>'
+            '<td class="clean" title="">no findings</td></tr>') in page
     assert '<script>' not in page
     assert '&lt;script&gt;' in page
 
@@ -191,3 +192,25 @@ def test_refuses_archive_members_outside_the_extraction_dir(tmp_path):
     with pytest.raises(tarfile.FilterError):
         report.load_archive(str(archive))
     assert not (tmp_path / 'evil').exists()
+
+
+def test_status_separates_findings_config_errors_and_not_run():
+    assert report.status('cppcheck', None) == ('none', 'not run')
+    assert report.status('cppcheck', {'results': 0, 'rules': {}}) == ('clean', 'no findings')
+    config_only = {'results': 4, 'rules': {'misra-config': 4}}
+    assert report.status('cppcheck', config_only) == ('config', '4 config errors')
+    mixed = {'results': 5, 'rules': {'misra-config': 4, 'nullPointer': 1}}
+    assert report.status('cppcheck', mixed) == ('findings', '1 finding')
+    # misra-config is a setup error only for cppcheck.
+    assert report.status('other', config_only) == ('findings', '4 findings')
+
+
+def test_cobra_rules_are_named_by_message(tmp_path):
+    cobra = json.loads(sarif('Cobra', ['R17', 'R17', 'R4']))
+    for index, result in enumerate(cobra['runs'][0]['results']):
+        result['ruleId'] = f'R{index}'  # Cobra numbers its SARIF rules per result
+    root = make_archive_dir(tmp_path, {('rcl', 'cobra.sarif'): json.dumps(cobra)})
+
+    result = report.load_archive_dir(root)
+
+    assert result['packages']['rcl']['Cobra']['rules'] == {'R17': 2, 'R4': 1}

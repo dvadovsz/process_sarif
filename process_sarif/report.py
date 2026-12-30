@@ -27,6 +27,9 @@ from .sarif import SarifFile
 
 REPORT_VERSION = 1
 
+# Rules that report a problem with the analyzer's own setup rather than with the code.
+CONFIG_RULES = {('cppcheck', 'misra-config')}
+
 
 def load_archive_dir(root: pathlib.Path) -> dict:
     """Return the report dict for an extracted build results archive."""
@@ -54,7 +57,7 @@ def load_archive_dir(root: pathlib.Path) -> dict:
         for result in sarif.results:
             counts['results'] += 1
             counts['levels'][str(result.level) if result.level else 'unknown'] += 1
-            counts['rules'][str(result.ruleId or result.message)] += 1
+            counts['rules'][rule_name(tool, result)] += 1
     for entry in packages.values():
         for counts in entry.values():
             counts['levels'] = dict(counts['levels'])
@@ -67,6 +70,28 @@ def load_archive_dir(root: pathlib.Path) -> dict:
         'packages': packages,
         'unparsed_sarif': unparsed,
     }
+
+
+def rule_name(tool: str, result) -> str:
+    """Return the name of the rule a result violated."""
+    # shortcut: Cobra numbers its SARIF rules per result (R0, R1, ...) and puts the JPL rule in
+    # the message, so use the message. Drop this once ament_cobra writes real rule IDs.
+    if tool == 'Cobra':
+        return str(result.message)
+    return str(result.ruleId or result.message)
+
+
+def status(tool: str, counts) -> tuple:
+    """Return (css class, short label) for one tool's results in one package."""
+    if counts is None:
+        return 'none', 'not run'
+    config = sum(n for rule, n in counts['rules'].items() if (tool, rule) in CONFIG_RULES)
+    findings = counts['results'] - config
+    if findings:
+        return 'findings', f'{findings} finding' + ('s' if findings != 1 else '')
+    if config:
+        return 'config', f'{config} config error' + ('s' if config != 1 else '')
+    return 'clean', 'no findings'
 
 
 def load_archive(path: str) -> dict:
@@ -90,11 +115,15 @@ def add_deltas(report: dict, previous: dict) -> None:
 
 def tool_totals(report: dict) -> dict:
     """Return, per tool, the packages it produced SARIF for and its total result count."""
-    totals = {tool: {'packages': 0, 'results': 0} for tool in report['tools']}
+    totals = {tool: {'packages': 0, 'results': 0, 'status': Counter()}
+              for tool in report['tools']}
     for entry in report['packages'].values():
-        for tool, counts in entry.items():
-            totals[tool]['packages'] += 1
-            totals[tool]['results'] += counts['results']
+        for tool in report['tools']:
+            counts = entry.get(tool)
+            totals[tool]['status'][status(tool, counts)[0]] += 1
+            if counts is not None:
+                totals[tool]['packages'] += 1
+                totals[tool]['results'] += counts['results']
     return totals
 
 
@@ -107,17 +136,21 @@ def render_html(report: dict) -> str:
     for package, entry in sorted(report['packages'].items()):
         cells = []
         for tool in tools:
-            if tool not in entry:
-                cells.append('<td class="none">not run</td>')
+            counts = entry.get(tool)
+            css, label = status(tool, counts)
+            if counts is None:
+                cells.append(f'<td class="{css}">{label}</td>')
                 continue
-            counts = entry[tool]
             delta = counts.get('delta')
             delta_txt = '' if not delta else f' <small>({delta:+d})</small>'
             top = ', '.join(f'{esc(rule)}: {n}' for rule, n in list(counts['rules'].items())[:5])
-            cells.append(f'<td title="{top}">{counts["results"]}{delta_txt}</td>')
+            cells.append(f'<td class="{css}" title="{top}">{label}{delta_txt}</td>')
         rows.append(f'<tr><th>{esc(package)}</th>{"".join(cells)}</tr>')
     summary = ''.join(
-        f'<tr><th>{esc(tool)}</th><td>{t["packages"]}</td><td>{t["results"]}</td></tr>'
+        f'<tr><th>{esc(tool)}</th><td>{t["packages"]}</td><td>{t["results"]}</td>'
+        + ''.join(f'<td class="{css}">{t["status"][css]}</td>'
+                  for css in ('clean', 'findings', 'config', 'none'))
+        + '</tr>'
         for tool, t in totals.items())
     unparsed = ''.join(f'<li>{esc(p)}</li>' for p in report['unparsed_sarif'])
     header = ''.join(f'<th>{esc(tool)}</th>' for tool in tools)
@@ -131,7 +164,11 @@ body {{ font-family: sans-serif; margin: 2em; }}
 table {{ border-collapse: collapse; margin-bottom: 2em; }}
 th, td {{ border: 1px solid #ccc; padding: 0.3em 0.6em; text-align: right; }}
 th {{ text-align: left; }}
-td.none {{ color: #999; }}
+td.clean, span.clean {{ background: #d9ead3; }}
+td.findings, span.findings {{ background: #fce5cd; }}
+td.config, span.config {{ background: #fff2cc; }}
+td.none, span.none {{ background: #eeeeee; color: #666; }}
+span {{ padding: 0 0.3em; }}
 </style>
 </head>
 <body>
@@ -141,12 +178,17 @@ Previous: {esc(report.get('previous_timestamp') or 'none')}.</p>
 <p>Test command: <code>{esc(report['test_command'] or 'unknown')}</code></p>
 <h2>By tool</h2>
 <table>
-<tr><th>Tool</th><th>Packages with SARIF</th><th>Results</th></tr>
+<tr><th>Tool</th><th>Packages with SARIF</th><th>Results</th>
+<th>No findings</th><th>Findings</th><th>Config errors only</th><th>Not run</th></tr>
 {summary}
 </table>
 <h2>By package</h2>
-<p>Result count per tool, with the change since the previous archive in brackets.
-"not run" means no parseable SARIF from that tool; see the list below.</p>
+<p>Each cell is one tool on one package: <span class="clean">no findings</span>,
+<span class="findings">findings</span> in the code,
+<span class="config">config errors</span> when the tool reported only problems with its own setup,
+or <span class="none">not run</span> when there is no parseable SARIF from that tool
+(see the list below). The change in result count since the previous archive is in brackets.
+Hover a cell for its most frequent rules.</p>
 <table>
 <tr><th>Package</th>{header}</tr>
 {''.join(rows)}
